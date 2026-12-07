@@ -144,9 +144,9 @@ android {
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
-        // F-Droid and GitHub ship webtor.app; the Google Play listing is
-        // torrentplayer.app (scripts/play-bundle.sh sets webtor.applicationId).
-        applicationId = providers.gradleProperty("webtor.applicationId").getOrElse("webtor.app")
+        // This app ships as webtor.tortube (separate app based on Torrent Player 2.7.2).
+        // scripts/play-bundle.sh may override it with -Pwebtor.applicationId.
+        applicationId = providers.gradleProperty("webtor.applicationId").getOrElse("webtor.tortube")
         minSdk = 26
         targetSdk = 36
         versionCode = 113

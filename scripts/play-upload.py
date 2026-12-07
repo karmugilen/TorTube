@@ -10,6 +10,9 @@ closed test "Alpha" is `alpha`, production is `production`. With Managed
 publishing off, committing the edit sends it for review and Play publishes it
 once approved. Needs only the standard library and `cryptography`.
 """
+import os, sys
+if os.environ.get("ALLOW_PUBLISH") != "1":
+    sys.exit("TorTube: Play upload is disabled in this copy")
 import base64
 import json
 import sys

@@ -48,7 +48,7 @@ echo "Built ${apk##*/}"
 echo "Waiting for the phone on adb..."
 timeout 30 adb wait-for-device || { echo "No phone on adb. Install later: scripts/install-apk.sh $name" >&2; exit 1; }
 top="$(timeout 10 adb shell dumpsys activity activities | grep -m1 topResumedActivity || true)"
-if [[ "$top" == *webtor.app/.PlayerActivity* && "${FORCE:-0}" != 1 ]]; then
+if [[ "$top" == *webtor.tortube/.PlayerActivity* && "${FORCE:-0}" != 1 ]]; then
     echo "The player is open on the phone; installing would close it. Re-run with FORCE=1 or: scripts/install-apk.sh $name" >&2
     exit 3
 fi

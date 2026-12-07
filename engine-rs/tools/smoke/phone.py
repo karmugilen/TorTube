@@ -51,7 +51,7 @@ def main():
         timestamp = adb('-s', serials[0], 'shell', 'date "+%m-%d %H:%M:%S.000"')['stdout'].strip()
         magnet, _ = sample('sintel')
         result['calls'].append(adb('-s', serials[0], 'shell',
-                                   'am start -W -a android.intent.action.VIEW -d ' + shlex.quote(magnet) + ' -p webtor.app'))
+                                   'am start -W -a android.intent.action.VIEW -d ' + shlex.quote(magnet) + ' -p webtor.tortube'))
         time.sleep(min(max(args.seconds, 1), 60))
         result['calls'].append(adb('-s', serials[0], 'shell', 'dumpsys activity activities'))
         logs = adb('-s', serials[0], 'logcat', '-d', '-t', '4000', '-T', timestamp, '-v', 'threadtime')

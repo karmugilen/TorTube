@@ -12,11 +12,15 @@
 # it differs (NDK, srclibs, toolchain, steps) it opens an MR. Never replace a
 # published APK; fix problems in a new version.
 set -euo pipefail
+# Publishing is off in this copy until its own Play listing / F-Droid recipe exist.
+if [ "${ALLOW_PUBLISH:-0}" != 1 ]; then
+    echo "TorTube: publishing is disabled (set up Play/F-Droid first, then remove this guard)" >&2; exit 1
+fi
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PUBLISH=0
 [ "${1:-}" = --publish ] && PUBLISH=1
-REPO=karmugilen/torrent-player
+REPO=karmugilen/TorTube
 CACHE="${CACHE:-$HOME/.cache/webtor-release}"
 WORK="${WORK:-$CACHE/work}"
 cd "$ROOT"

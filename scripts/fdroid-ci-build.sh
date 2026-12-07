@@ -3,6 +3,10 @@
 # fdroiddata mounted at /builds/fdroiddata. Mirrors the "fdroid build" job in
 # fdroiddata's .gitlab-ci.yml (without publish), so the APK matches F-Droid's.
 set -xe
+# Publishing is off in this copy until its own Play listing / F-Droid recipe exist.
+if [ "${ALLOW_PUBLISH:-0}" != 1 ]; then
+    echo "TorTube: publishing is disabled (set up Play/F-Droid first, then remove this guard)" >&2; exit 1
+fi
 CI_PROJECT_DIR=/builds/fdroiddata
 cd $CI_PROJECT_DIR
 source /etc/profile.d/bsenv.sh

@@ -18,14 +18,18 @@
 # (default ~/.config/webtor/play-service-account.json); see docs/PLAY_STORE.md.
 # Without it the script stops after GitHub and prints the manual Play steps.
 set -euo pipefail
+# Publishing is off in this copy until its own Play listing / F-Droid recipe exist.
+if [ "${ALLOW_PUBLISH:-0}" != 1 ]; then
+    echo "TorTube: publishing is disabled (set up Play/F-Droid first, then remove this guard)" >&2; exit 1
+fi
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 NAME="${1:-}"
 DRY=0; [ "${2:-}" = --dry-run ] && DRY=1
-REPO=karmugilen/torrent-player
-BRANCH=karmugilen/rust-engine
-PLAY_PACKAGE=torrentplayer.app
+REPO=karmugilen/TorTube
+BRANCH=main
+PLAY_PACKAGE=webtor.tortube
 PLAY_TRACK="${PLAY_TRACK:-alpha}"
 PLAY_KEY="${PLAY_KEY:-$HOME/.config/webtor/play-service-account.json}"
 SIGNER=b26e9a22c1a40c5f8bd2bb5ba9e8639f7835c1ca986e9607e240beeddbd9f71f

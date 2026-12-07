@@ -25,6 +25,10 @@
 # copying the last build block, "recipe: changed" when fdroiddata needs a merge
 # request with $WORK/fdroiddata/metadata/webtor.app.yml.
 set -euo pipefail
+# Publishing is off in this copy until its own Play listing / F-Droid recipe exist.
+if [ "${ALLOW_PUBLISH:-0}" != 1 ]; then
+    echo "TorTube: publishing is disabled (set up Play/F-Droid first, then remove this guard)" >&2; exit 1
+fi
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 COMMIT="$(git -C "$ROOT" rev-parse "${1:-HEAD}")"
