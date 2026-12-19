@@ -47,7 +47,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.key.Key
@@ -180,10 +179,10 @@ fun LibraryScreen(
                     title = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             androidx.compose.foundation.Image(
-                                androidx.compose.ui.res.painterResource(R.drawable.ic_launcher_foreground),
+                                androidx.compose.ui.res.painterResource(R.drawable.ic_brand),
                                 contentDescription = null,
-                                // The icon art fills the middle 60%; zoom past the padding.
-                                modifier = Modifier.size(if (isTv) 28.dp else 24.dp).scale(1.7f),
+                                // Full-colour app logo (visible part of the launcher icon).
+                                modifier = Modifier.size(if (isTv) 28.dp else 24.dp),
                             )
                             Spacer(Modifier.width(if (isTv) 12.dp else 8.dp))
                             Text(
