@@ -7,11 +7,11 @@ plugins {
 }
 
 android {
-    namespace = "webtor.seekprobe"
+    namespace = "kar.tortube.seekprobe"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "webtor.seekprobe"
+        applicationId = "kar.tortube.seekprobe"
         minSdk = 26
         targetSdk = 34
         versionCode = 1

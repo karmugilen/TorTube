@@ -1,6 +1,6 @@
 //! JNI exports matching `engine-go/main.go` and `EngineHost.kt`.
 //!
-//! Nine `Java_webtor_app_EngineHost_*` symbols are exported for
+//! Nine `Java_kar_tortube_EngineHost_*` symbols are exported for
 //! `System.loadLibrary("engine")`. A single global [`EngineHostApi`] is
 //! installed by `startEngine` (via a registered factory or the unwired stub).
 
@@ -128,9 +128,9 @@ fn new_java_bytes(env: &mut JNIEnv<'_>, data: &[u8]) -> jbyteArray {
 
 const MAX_READ_SIZE: jint = 1024 * 1024;
 
-/// `Java_webtor_app_EngineHost_startEngine`
+/// `Java_kar_tortube_EngineHost_startEngine`
 #[no_mangle]
-pub extern "system" fn Java_webtor_app_EngineHost_startEngine(
+pub extern "system" fn Java_kar_tortube_EngineHost_startEngine(
     mut env: JNIEnv,
     _host: JObject,
     download_dir: JByteArray,
@@ -151,9 +151,9 @@ pub extern "system" fn Java_webtor_app_EngineHost_startEngine(
     }
 }
 
-/// `Java_webtor_app_EngineHost_requestEngine`
+/// `Java_kar_tortube_EngineHost_requestEngine`
 #[no_mangle]
-pub extern "system" fn Java_webtor_app_EngineHost_requestEngine(
+pub extern "system" fn Java_kar_tortube_EngineHost_requestEngine(
     mut env: JNIEnv,
     _host: JObject,
     method: JString,
@@ -179,9 +179,9 @@ pub extern "system" fn Java_webtor_app_EngineHost_requestEngine(
     }
 }
 
-/// `Java_webtor_app_EngineHost_waitForEngineEvent`
+/// `Java_kar_tortube_EngineHost_waitForEngineEvent`
 #[no_mangle]
-pub extern "system" fn Java_webtor_app_EngineHost_waitForEngineEvent(
+pub extern "system" fn Java_kar_tortube_EngineHost_waitForEngineEvent(
     _env: JNIEnv,
     _host: JObject,
     after_version: jlong,
@@ -203,9 +203,9 @@ pub extern "system" fn Java_webtor_app_EngineHost_waitForEngineEvent(
     }
 }
 
-/// `Java_webtor_app_EngineHost_openPlayback`
+/// `Java_kar_tortube_EngineHost_openPlayback`
 #[no_mangle]
-pub extern "system" fn Java_webtor_app_EngineHost_openPlayback(
+pub extern "system" fn Java_kar_tortube_EngineHost_openPlayback(
     mut env: JNIEnv,
     _host: JObject,
     id: JString,
@@ -227,9 +227,9 @@ pub extern "system" fn Java_webtor_app_EngineHost_openPlayback(
     }
 }
 
-/// `Java_webtor_app_EngineHost_readPlayback`
+/// `Java_kar_tortube_EngineHost_readPlayback`
 #[no_mangle]
-pub extern "system" fn Java_webtor_app_EngineHost_readPlayback(
+pub extern "system" fn Java_kar_tortube_EngineHost_readPlayback(
     env: JNIEnv,
     _host: JObject,
     handle: jlong,
@@ -268,9 +268,9 @@ pub extern "system" fn Java_webtor_app_EngineHost_readPlayback(
     }
 }
 
-/// `Java_webtor_app_EngineHost_closePlayback`
+/// `Java_kar_tortube_EngineHost_closePlayback`
 #[no_mangle]
-pub extern "system" fn Java_webtor_app_EngineHost_closePlayback(
+pub extern "system" fn Java_kar_tortube_EngineHost_closePlayback(
     _env: JNIEnv,
     _host: JObject,
     handle: jlong,
@@ -282,9 +282,9 @@ pub extern "system" fn Java_webtor_app_EngineHost_closePlayback(
     }));
 }
 
-/// `Java_webtor_app_EngineHost_openPreview`
+/// `Java_kar_tortube_EngineHost_openPreview`
 #[no_mangle]
-pub extern "system" fn Java_webtor_app_EngineHost_openPreview(
+pub extern "system" fn Java_kar_tortube_EngineHost_openPreview(
     mut env: JNIEnv,
     _host: JObject,
     id: JString,
@@ -306,9 +306,9 @@ pub extern "system" fn Java_webtor_app_EngineHost_openPreview(
     }
 }
 
-/// `Java_webtor_app_EngineHost_readPreview`
+/// `Java_kar_tortube_EngineHost_readPreview`
 #[no_mangle]
-pub extern "system" fn Java_webtor_app_EngineHost_readPreview(
+pub extern "system" fn Java_kar_tortube_EngineHost_readPreview(
     env: JNIEnv,
     _host: JObject,
     handle: jlong,
@@ -349,9 +349,9 @@ pub extern "system" fn Java_webtor_app_EngineHost_readPreview(
     }
 }
 
-/// `Java_webtor_app_EngineHost_closePreview`
+/// `Java_kar_tortube_EngineHost_closePreview`
 #[no_mangle]
-pub extern "system" fn Java_webtor_app_EngineHost_closePreview(
+pub extern "system" fn Java_kar_tortube_EngineHost_closePreview(
     _env: JNIEnv,
     _host: JObject,
     handle: jlong,
@@ -365,13 +365,13 @@ pub extern "system" fn Java_webtor_app_EngineHost_closePreview(
 
 /// Exported symbol names expected in `libengine.so` (for tests).
 pub const JNI_EXPORT_SYMBOLS: &[&str] = &[
-    "Java_webtor_app_EngineHost_startEngine",
-    "Java_webtor_app_EngineHost_requestEngine",
-    "Java_webtor_app_EngineHost_waitForEngineEvent",
-    "Java_webtor_app_EngineHost_openPlayback",
-    "Java_webtor_app_EngineHost_readPlayback",
-    "Java_webtor_app_EngineHost_closePlayback",
-    "Java_webtor_app_EngineHost_openPreview",
-    "Java_webtor_app_EngineHost_readPreview",
-    "Java_webtor_app_EngineHost_closePreview",
+    "Java_kar_tortube_EngineHost_startEngine",
+    "Java_kar_tortube_EngineHost_requestEngine",
+    "Java_kar_tortube_EngineHost_waitForEngineEvent",
+    "Java_kar_tortube_EngineHost_openPlayback",
+    "Java_kar_tortube_EngineHost_readPlayback",
+    "Java_kar_tortube_EngineHost_closePlayback",
+    "Java_kar_tortube_EngineHost_openPreview",
+    "Java_kar_tortube_EngineHost_readPreview",
+    "Java_kar_tortube_EngineHost_closePreview",
 ];

@@ -20,7 +20,7 @@ OUT="$HERE/../app/src/main/jniLibs/arm64-v8a"
 NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_HOME:-}/ndk/28.2.13676358}}"
 [ -d "$NDK" ] || { echo "Android NDK not found; set ANDROID_NDK_HOME" >&2; exit 1; }
 
-# Pinned versions (tag names). Keep in step with webtor.app.yml srclibs and NOTICE.md.
+# Pinned versions (tag names). Keep in step with kar.tortube.yml srclibs and NOTICE.md.
 V_DAV1D=1.4.3
 V_FFMPEG=n7.1
 V_FREETYPE=VER-2-13-3

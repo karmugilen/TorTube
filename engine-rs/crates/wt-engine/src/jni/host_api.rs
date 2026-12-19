@@ -7,7 +7,7 @@
 pub trait EngineHostApi: Send + Sync + 'static {
     /// Start the native engine.
     ///
-    /// Go: `Java_webtor_app_EngineHost_startEngine` → `initializeAndroidEngine`.
+    /// Go: `Java_kar_tortube_EngineHost_startEngine` → `initializeAndroidEngine`.
     ///
     /// - `download_dir` is the UTF-8 absolute path bytes from Kotlin
     ///   (`downloadDir().absolutePath.toByteArray(UTF_8)`).
@@ -21,7 +21,7 @@ pub trait EngineHostApi: Send + Sync + 'static {
 
     /// Dispatch a control HTTP-style request over JNI.
     ///
-    /// Go: `Java_webtor_app_EngineHost_requestEngine`.
+    /// Go: `Java_kar_tortube_EngineHost_requestEngine`.
     ///
     /// Returns a byte payload framed as `"{status}\\n{body}"` where `status` is
     /// a decimal HTTP status and `body` is the raw response bytes (JSON for most
@@ -36,7 +36,7 @@ pub trait EngineHostApi: Send + Sync + 'static {
 
     /// Block until the engine change version advances past `after_version`.
     ///
-    /// Go: `Java_webtor_app_EngineHost_waitForEngineEvent`.
+    /// Go: `Java_kar_tortube_EngineHost_waitForEngineEvent`.
     ///
     /// - Engine not started → sleep 250 ms and return `after_version`.
     /// - `timeout_millis <= 0` or `> 60_000` → clamp to 30 seconds.
@@ -46,7 +46,7 @@ pub trait EngineHostApi: Send + Sync + 'static {
 
     /// Open a playback reader for torrent `id` at `file_index`.
     ///
-    /// Go: `Java_webtor_app_EngineHost_openPlayback`.
+    /// Go: `Java_kar_tortube_EngineHost_openPlayback`.
     ///
     /// Returns a positive opaque handle, or `0` when the engine is missing or
     /// `OpenPlayback` fails (Go logs the error and returns 0).
@@ -54,7 +54,7 @@ pub trait EngineHostApi: Send + Sync + 'static {
 
     /// Read up to `buf.len()` bytes at `offset` from a playback handle.
     ///
-    /// Go: `Java_webtor_app_EngineHost_readPlayback`.
+    /// Go: `Java_kar_tortube_EngineHost_readPlayback`.
     ///
     /// - Unknown handle, `size < 0`, `size > 1 MiB`, or `size` larger than the
     ///   Java `target` array → return `-1`.
@@ -68,26 +68,26 @@ pub trait EngineHostApi: Send + Sync + 'static {
 
     /// Close a playback handle.
     ///
-    /// Go: `Java_webtor_app_EngineHost_closePlayback`.
+    /// Go: `Java_kar_tortube_EngineHost_closePlayback`.
     /// Missing handles are ignored; a present handle is deleted and `Close`d.
     fn close_playback(&self, handle: i64);
 
     /// Open a preview reader for torrent `id` at `file_index`.
     ///
-    /// Go: `Java_webtor_app_EngineHost_openPreview`.
+    /// Go: `Java_kar_tortube_EngineHost_openPreview`.
     /// Same handle/`0` semantics as [`open_playback`].
     fn open_preview(&self, id: &str, file_index: i32) -> i64;
 
     /// Read preview bytes into `buf`.
     ///
-    /// Go: `Java_webtor_app_EngineHost_readPreview`.
+    /// Go: `Java_kar_tortube_EngineHost_readPreview`.
     /// Same validation and `-1`/`n` return codes as [`read_playback`]. Go also
     /// rejects a negative `n` from the reader (returns `-1`).
     fn read_preview(&self, handle: i64, offset: i64, buf: &mut [u8]) -> i32;
 
     /// Close a preview handle.
     ///
-    /// Go: `Java_webtor_app_EngineHost_closePreview`.
+    /// Go: `Java_kar_tortube_EngineHost_closePreview`.
     /// Missing handles are ignored; a present handle is deleted and `Close`d.
     fn close_preview(&self, handle: i64);
 }

@@ -1,5 +1,5 @@
--keep class webtor.app.EngineHost { *; }
--keep class webtor.app.WebtorApp { *; }
+-keep class kar.tortube.EngineHost { *; }
+-keep class kar.tortube.WebtorApp { *; }
 -keepclasseswithmembernames class * {
     native <methods>;
 }

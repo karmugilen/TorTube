@@ -334,11 +334,11 @@ impl EngineServer {
             total_half_open_conns: half_open_total,
             torrent_peers_high_water: 120.max(effective_peers * 4),
             torrent_peers_low_water: 40.max(effective_peers * 2),
-            http_user_agent: format!("TorrentPlayer/{}", crate::version::app_version()),
+            http_user_agent: format!("TorTube/{}", crate::version::app_version()),
             port_forwarding: true,
             local_service_discovery: true,
             extended_handshake_client_version: format!(
-                "Torrent Player {}",
+                "TorTube {}",
                 crate::version::app_version()
             ),
             ice_servers: [

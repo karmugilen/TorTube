@@ -62,7 +62,7 @@ val cleanOtherEngineLibs by tasks.registering(Delete::class) {
 }
 
 // shared/policy.json holds the settings defaults and tuning both apps use (see
-// shared/README.md). It is turned into the Kotlin object webtor.app.Policy at build
+// shared/README.md). It is turned into the Kotlin object kar.tortube.Policy at build
 // time, so the values are compile-time constants and the app reads no file at startup.
 // JSON objects become nested objects with the same names; keys starting with "_" are notes.
 abstract class GeneratePolicy : DefaultTask() {
@@ -80,9 +80,9 @@ abstract class GeneratePolicy : DefaultTask() {
         val out = StringBuilder()
         out.append("// Generated from shared/policy.json by the generatePolicy task. Do not edit.\n")
         out.append("@file:Suppress(\"ClassName\", \"ObjectPropertyName\")\n\n")
-        out.append("package webtor.app\n\n")
+        out.append("package kar.tortube\n\n")
         writeObject(out, "Policy", root, "")
-        val file = outputDir.get().asFile.resolve("webtor/app/Policy.kt")
+        val file = outputDir.get().asFile.resolve("kar/tortube/Policy.kt")
         file.parentFile.mkdirs()
         file.writeText(out.toString())
     }
@@ -123,7 +123,7 @@ abstract class GeneratePolicy : DefaultTask() {
 
 val generatePolicy by tasks.registering(GeneratePolicy::class) {
     group = "build"
-    description = "Generate webtor.app.Policy from shared/policy.json"
+    description = "Generate kar.tortube.Policy from shared/policy.json"
     policyJson.set(repoRoot.resolve("shared/policy.json"))
 }
 
@@ -139,14 +139,14 @@ tasks.named("preBuild") {
 }
 
 android {
-    namespace = "webtor.app"
+    namespace = "kar.tortube"
     compileSdk = 36
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
-        // This app ships as webtor.tortube (separate app based on Torrent Player 2.8.1).
+        // TorTube: own app ID and Kotlin package kar.tortube; started from Torrent Player 2.8.1.
         // scripts/play-bundle.sh may override it with -Pwebtor.applicationId.
-        applicationId = providers.gradleProperty("webtor.applicationId").getOrElse("webtor.tortube")
+        applicationId = providers.gradleProperty("webtor.applicationId").getOrElse("com.karmugilen.tortube")
         minSdk = 26
         targetSdk = 36
         versionCode = 115

@@ -70,11 +70,11 @@ echo "GitHub release $TAG: OK"
 # 5. fdroiddata MR only when the build block changed.
 if [ "$PLAN" = "recipe: changed" ]; then
     FD="$WORK/fdroiddata"
-    BRANCH="webtor.app-$NAME"
+    BRANCH="kar.tortube-$NAME"
     git -C "$FD" remote get-url fork >/dev/null 2>&1 ||
         git -C "$FD" remote add fork https://gitlab.com/karmugilrc/fdroiddata.git
     git -C "$FD" checkout -q -B "$BRANCH"
-    git -C "$FD" add metadata/webtor.app.yml
+    git -C "$FD" add metadata/kar.tortube.yml
     git -C "$FD" commit -qm "Update Torrent Player to $NAME ($CODE)"
     # The fork rejects shallow pushes whose base it does not have.
     git -C "$FD" fetch -q origin master --shallow-since="$(date -d '-10 days' +%F)"

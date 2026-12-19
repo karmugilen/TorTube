@@ -29,7 +29,7 @@ NAME="${1:-}"
 DRY=0; [ "${2:-}" = --dry-run ] && DRY=1
 REPO=karmugilen/TorTube
 BRANCH=main
-PLAY_PACKAGE=webtor.tortube
+PLAY_PACKAGE=com.karmugilen.tortube
 PLAY_TRACK="${PLAY_TRACK:-alpha}"
 PLAY_KEY="${PLAY_KEY:-$HOME/.config/webtor/play-service-account.json}"
 SIGNER=b26e9a22c1a40c5f8bd2bb5ba9e8639f7835c1ca986e9607e240beeddbd9f71f

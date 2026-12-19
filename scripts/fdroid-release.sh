@@ -23,7 +23,7 @@
 #
 # Writes $WORK/plan: "recipe: same" when checkupdates can add this version by
 # copying the last build block, "recipe: changed" when fdroiddata needs a merge
-# request with $WORK/fdroiddata/metadata/webtor.app.yml.
+# request with $WORK/fdroiddata/metadata/kar.tortube.yml.
 set -euo pipefail
 # Publishing is off in this copy until its own Play listing / F-Droid recipe exist.
 if [ "${ALLOW_PUBLISH:-0}" != 1 ]; then
@@ -73,9 +73,9 @@ fi
 rm -f "$WORK/plan" "$WORK"/*.apk
 
 # Add this version as a copy of the recipe's last build, as checkupdates would.
-# When the build steps change, the repo's webtor.app.yml carries this version's
+# When the build steps change, the repo's kar.tortube.yml carries this version's
 # block and that block is used instead.
-python3 - "$WORK/fdroiddata/metadata/webtor.app.yml" "$NAME" "$CODE" "$COMMIT" "$ROOT/webtor.app.yml" "$NDK" "$WORK/plan" <<'PY'
+python3 - "$WORK/fdroiddata/metadata/kar.tortube.yml" "$NAME" "$CODE" "$COMMIT" "$ROOT/kar.tortube.yml" "$NDK" "$WORK/plan" <<'PY'
 import re, sys
 path, name, code, commit, ours, ndk, plan = sys.argv[1:]
 text = open(path).read()
@@ -90,7 +90,7 @@ block = last.group(0).rstrip("\n") + "\n"
 for b in blocks(open(ours).read()):
     if re.search(rf"^    versionCode: {code}$", b.group(0), re.M):
         block = b.group(0).rstrip("\n") + "\n"
-        print(f"Using the build steps for {code} from webtor.app.yml")
+        print(f"Using the build steps for {code} from kar.tortube.yml")
 block = re.sub(r"^  - versionName: .*$", f"  - versionName: {name}", block, flags=re.M)
 block = re.sub(r"^    versionCode: .*$", f"    versionCode: {code}", block, flags=re.M)
 block = re.sub(r"^    commit: .*$", f"    commit: {commit}", block, flags=re.M)
@@ -120,7 +120,7 @@ else
     # The cached build dir keeps srclib clones, but fdroid reuses an app clone it
     # finds there without fetching, so a new commit is missing ("unable to read
     # tree"). Clone the app fresh every run; it is small.
-    rm -rf "$CACHE/home-build/webtor.app" "$CACHE/home-build/.fdroidvcs-webtor.app"
+    rm -rf "$CACHE/home-build/kar.tortube" "$CACHE/home-build/.fdroidvcs-kar.tortube"
 
     # git:// (port 9418) is blocked on some networks, and Savannah's https is often
     # too overloaded to clone from, so take the freetype srclib from freedesktop's
@@ -140,7 +140,7 @@ else
         -v "$CACHE/root-cache:/root/.cache" \
         -v "$WORK/fdroiddata:/builds/fdroiddata" \
         -v "$ROOT/scripts/fdroid-ci-build.sh:/run.sh:ro" \
-        "$IMAGE" bash /run.sh "webtor.app:$CODE" >"$WORK/build.log" 2>&1 ||
+        "$IMAGE" bash /run.sh "kar.tortube:$CODE" >"$WORK/build.log" 2>&1 ||
         { tail -40 "$WORK/build.log"; echo "F-Droid build failed; log: $WORK/build.log" >&2; exit 1; }
 
     $DOCKER run --rm -v "$CACHE:/c" "$IMAGE" chown -R "$(id -u):$(id -g)" /c
@@ -169,7 +169,7 @@ set +a
     --out "$OUT" "$UNSIGNED"
 rm -f "$OUT.idsig"
 
-WANT="$(sed -n 's/^AllowedAPKSigningKeys: *//p' "$WORK/fdroiddata/metadata/webtor.app.yml")"
+WANT="$(sed -n 's/^AllowedAPKSigningKeys: *//p' "$WORK/fdroiddata/metadata/kar.tortube.yml")"
 GOT="$("$APKSIGNER" verify --print-certs "$OUT" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
 [ "$GOT" = "$WANT" ] || { echo "Signer $GOT is not F-Droid's allowed key $WANT" >&2; exit 1; }
 

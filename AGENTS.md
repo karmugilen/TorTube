@@ -1,4 +1,4 @@
-# TorTube (webtor.tortube), based on Torrent Player 2.7.2
+# TorTube (com.karmugilen.tortube), based on Torrent Player 2.7.2
 
 - **One session, one worktree.** Work on your own branch in your own worktree (Orca makes one). Before committing, run `git worktree list`: if another worktree has your branch checked out, stop and ask the user. To undo committed work, use `git revert`, never reset.
 - **Release:** publishing (ship.sh, release.sh, play-upload) is disabled in this repo until its own Play listing and F-Droid recipe exist.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the Google Play App Bundle as torrentplayer.app (F-Droid and GitHub
-# ship webtor.app), signed with the release key; see docs/PLAY_STORE.md.
+# ship kar.tortube), signed with the release key; see docs/PLAY_STORE.md.
 # Output: artifacts/*.aab
 set -euo pipefail
 # Publishing is off in this copy until its own Play listing / F-Droid recipe exist.
@@ -14,7 +14,7 @@ set -a
 set +a
 NAME="$(sed -n 's/^ *versionName = "\(.*\)"$/\1/p' "$ROOT/android/app/build.gradle.kts")"
 cd "$ROOT/android"
-./gradlew -q clean :app:bundleRelease -Pwebtor.applicationId=webtor.tortube
+./gradlew -q clean :app:bundleRelease -Pwebtor.applicationId=com.karmugilen.tortube
 OUT="$ROOT/artifacts/torrent-player-$NAME.aab"
 cp app/build/outputs/bundle/release/app-release.aab "$OUT"
 keytool -printcert -jarfile "$OUT" | grep -m1 'SHA256:'

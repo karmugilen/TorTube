@@ -1,7 +1,7 @@
 //! JNI export smoke tests for wt-engine.
 //!
 //! 1. Symbol check: the built cdylib must export exactly the nine
-//!    `Java_webtor_app_EngineHost_*` names (via `nm -D` / `llvm-nm -D`).
+//!    `Java_kar_tortube_EngineHost_*` names (via `nm -D` / `llvm-nm -D`).
 //! 2. Optional JVM invocation test exercising a fake `EngineHostApi` through
 //!    the JNI functions — skipped cleanly when no JVM is available.
 
@@ -203,7 +203,7 @@ fn parse_dynamic_symbols(nm_output: &str) -> BTreeSet<String> {
             "T" | "t" | "D" | "d" | "B" | "b" | "R" | "r" | "W" | "w"
         ) {
             let name = name.strip_prefix('_').unwrap_or(name);
-            if name.starts_with("Java_webtor_app_EngineHost_") {
+            if name.starts_with("Java_kar_tortube_EngineHost_") {
                 out.insert(name.to_string());
             }
         }
@@ -352,7 +352,7 @@ fn jvm_invocation_fake_host_optional() {
     let raw = env.get_raw();
     let rc = unsafe {
         let env_for_call = jni::JNIEnv::from_raw(raw).expect("from_raw");
-        engine::jni::Java_webtor_app_EngineHost_startEngine(
+        engine::jni::Java_kar_tortube_EngineHost_startEngine(
             env_for_call,
             jni::objects::JObject::null(),
             dir,

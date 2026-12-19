@@ -16,7 +16,7 @@ export ANDROID_HOME=/opt/android-sdk
 # them. Every cached download is pinned (srclib commits, Cargo.lock checksums,
 # NDK checksum), so the APK is the same as from a cold run.
 rm -f /etc/apt/apt.conf.d/docker-clean
-build=${1:-webtor.app:98}
+build=${1:-kar.tortube:98}
 
 chown -R $(whoami) .
 test -d build || mkdir build

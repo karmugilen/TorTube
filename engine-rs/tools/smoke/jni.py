@@ -27,7 +27,7 @@ def main():
         raise SystemExit('less than 25 GiB disk free')
     classes = ROOT / 'jni-classes'
     classes.mkdir(exist_ok=True)
-    source = Path(__file__).parent / 'jni/webtor/app/EngineHost.java'
+    source = Path(__file__).parent / 'jni/kar/tortube/EngineHost.java'
     subprocess.run(['javac', '-Xlint:all', '-Werror', '-d', str(classes), str(source)], check=True)
     results = []
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -42,7 +42,7 @@ def main():
             index, video = max(choices, key=lambda pair: pair[1][b'length'])
             work = ROOT / f'jni-{args.label}-{name}'
             work.mkdir(exist_ok=False)
-            command = ['java', '-Xcheck:jni', '-Xmx128m', '-cp', str(classes), 'webtor.app.EngineHost',
+            command = ['java', '-Xcheck:jni', '-Xmx128m', '-cp', str(classes), 'kar.tortube.EngineHost',
                        str(args.library.resolve()), str(work), base64.b64encode(magnet.encode()).decode(),
                        str(len(files)), str(index), str(video[b'length'])]
             print(f'RUN JNI {args.label} {name}', flush=True)
