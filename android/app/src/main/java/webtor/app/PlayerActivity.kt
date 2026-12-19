@@ -61,8 +61,19 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.ScreenLockRotation
 import androidx.compose.material.icons.filled.ScreenRotation
@@ -266,7 +277,11 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
      * fill the screen (one mpv, nothing reloads).
      */
     private var detailKey: String? = null
-    private val pageMode get() = detailKey != null
+    private val isTv by lazy { isTvDevice() }
+    private val pageMode get() = detailKey != null && !isTv
+    /** On landscape tablets, Fullscreen toggles split-screen vs 100% fullscreen without rotating. */
+    private val tabletFullscreen = mutableStateOf(false)
+    private fun isTablet(): Boolean = !isTv && resources.configuration.smallestScreenWidthDp >= 600
     /** After the fullscreen buttons force a side, follow the sensor again once the phone is turned that way: 1 portrait, 2 landscape. */
     @Volatile private var unlockWhen = 0
     private val orientationListener by lazy {
@@ -288,6 +303,10 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     private fun isLandscape() = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
 
     private fun setFullscreen(on: Boolean) {
+        if (isTablet() && isLandscape()) {
+            tabletFullscreen.value = on
+            return
+        }
         rotationLocked.value = false
         unlockWhen = if (on) 2 else 1
         requestedOrientation = if (on) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
@@ -295,7 +314,12 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 
     /** Back: fullscreen goes back to the page; the page closes the video and goes to the library. */
     private fun back() {
-        if (!pageMode) return close()
+        if (isTv || !pageMode) return close()
+        if (isTablet() && isLandscape()) {
+            if (tabletFullscreen.value) { tabletFullscreen.value = false; return }
+            (application as WebtorApp).session.closeFiles()
+            return close()
+        }
         if (isLandscape()) { setFullscreen(false); return }
         // The page and the video leave together, like leaving a detail page.
         (application as WebtorApp).session.closeFiles()
@@ -363,7 +387,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        detailKey = intent.getStringExtra("detail_key")
+        detailKey = if (isTv) null else intent.getStringExtra("detail_key")
         if (BuiltInPlayer.rememberBrightness(this)) BuiltInPlayer.savedBrightness(this).takeIf { it >= 0f }?.let { saved ->
             window.attributes = window.attributes.apply { screenBrightness = saved }
         }
@@ -405,9 +429,11 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                 app.session.ui.map { Look(it.darkTheme, it.appTheme, it.reducedEffects, it.dynamicColors) }
                     .distinctUntilChanged()
             }.collectAsState(app.session.ui.value.let { Look(it.darkTheme, it.appTheme, it.reducedEffects, it.dynamicColors) })
-            val landscape = androidx.compose.ui.platform.LocalConfiguration.current.orientation ==
-                android.content.res.Configuration.ORIENTATION_LANDSCAPE
-            val full = !pageMode || landscape || inPip.value
+            val cfg = androidx.compose.ui.platform.LocalConfiguration.current
+            val landscape = cfg.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+            val tabletSplit = pageMode && !isTv && cfg.smallestScreenWidthDp >= 600 &&
+                landscape && !tabletFullscreen.value && !inPip.value
+            val full = !pageMode || inPip.value || (landscape && !tabletSplit)
             LaunchedEffect(full) {
                 WindowInsetsControllerCompat(window, window.decorView).apply {
                     if (full) hide(WindowInsetsCompat.Type.systemBars()) else show(WindowInsetsCompat.Type.systemBars())
@@ -417,7 +443,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                 // How far the page has pushed the video up: 0 (all shown) down to minus its height.
                 // The video scrolls away with the page and comes back when the list is at its top.
                 val shift = remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
-                LaunchedEffect(full) { shift.floatValue = 0f }
+                LaunchedEffect(full, tabletSplit) { shift.floatValue = 0f }
                 androidx.compose.foundation.layout.BoxWithConstraints(
                     Modifier.fillMaxSize()
                         .background(if (full) Color.Black else MaterialTheme.colorScheme.background)
@@ -443,68 +469,93 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                             }
                         }
                     }
-                    Column(Modifier.fillMaxSize().then(if (full) Modifier else Modifier.nestedScroll(scroll))) {
-                    // Same node in both layouts, so the video surface is kept, never rebuilt.
-                    // On the page its slot shrinks as the page scrolls and the video slides up out of it.
-                    Box(if (full) Modifier.fillMaxSize() else Modifier.fillMaxWidth()
-                        .layout { m, c ->
-                            val h = playerH.toInt()
-                            val p = m.measure(c.copy(minHeight = h, maxHeight = h))
-                            val shown = (playerH + shift.floatValue).toInt().coerceIn(0, h)
-                            layout(p.width, shown) { p.place(0, shown - h) }
-                        }
-                        .clipToBounds()) {
-                        androidx.compose.material3.MaterialTheme(colorScheme = androidx.compose.material3.darkColorScheme(
-                            primary = Color.White, onPrimary = Color.Black,
-                        )) { PlayerScreen(
-                            surface = { SurfaceView(it).apply {
-                                holder.addCallback(surfaceCallback)
-                                videoView = this
-                                // Keep the PiP hint on the video's real place on screen.
-                                addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
-                                    if (l != ol || t != ot || r != or || b != ob) updatePip()
+                    // Single Layout node keeps the SurfaceView alive across phone portrait,
+                    // tablet landscape split-screen, and fullscreen without rebuilding mpv.
+                    androidx.compose.ui.layout.Layout(
+                        modifier = Modifier.fillMaxSize().then(if (full || tabletSplit) Modifier else Modifier.nestedScroll(scroll)),
+                        content = {
+                            Box(Modifier.clipToBounds()) {
+                                androidx.compose.material3.MaterialTheme(colorScheme = androidx.compose.material3.darkColorScheme(
+                                    primary = Color.White, onPrimary = Color.Black,
+                                )) { PlayerScreen(
+                                    surface = { SurfaceView(it).apply {
+                                        holder.addCallback(surfaceCallback)
+                                        videoView = this
+                                        // Keep the PiP hint on the video's real place on screen.
+                                        addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+                                            if (l != ol || t != ot || r != or || b != ob) updatePip()
+                                        }
+                                    } },
+                                    onBack = ::back,
+                                    compact = !full,
+                                ) }
+                            }
+                            if (!full) {
+                                // The detail page sits below the video on phones and to the right on landscape tablets.
+                                val ui by app.session.ui.collectAsState()
+                                val entry = ui.library.find { it.key == detailKey }
+                                Box(Modifier.background(MaterialTheme.colorScheme.background)) {
+                                    if (entry != null) TorrentFilesScreen(
+                                        entry = entry,
+                                        error = ui.error,
+                                        onBack = ::back,
+                                        onPlay = ::playFile,
+                                        onToggleFile = { index -> app.session.toggleDownloadFile(entry.key, index) },
+                                        onPause = { app.session.pause(entry) },
+                                        onResume = { app.session.resume(entry) },
+                                        onDrop = { app.session.drop(entry) },
+                                        onDelete = { app.session.requestDelete(entry) },
+                                        embedded = true,
+                                        playingIndex = items.getOrNull(playlistPos.intValue)?.let { fileOf(it)?.second?.index },
+                                    )
                                 }
-                            } },
-                            onBack = ::back,
-                            compact = !full,
-                        ) }
-                    }
-                    if (!full) {
-                        // The page below the video reads the full state; it is gone in fullscreen and PiP.
-                        val ui by app.session.ui.collectAsState()
-                        val entry = ui.library.find { it.key == detailKey }
-                        Box(Modifier.fillMaxWidth().weight(1f).background(MaterialTheme.colorScheme.background)) {
-                            if (entry != null) TorrentFilesScreen(
-                                entry = entry,
-                                error = ui.error,
-                                onBack = ::back,
-                                onPlay = ::playFile,
-                                onToggleFile = { index -> app.session.toggleDownloadFile(entry.key, index) },
-                                onPause = { app.session.pause(entry) },
-                                onResume = { app.session.resume(entry) },
-                                onDrop = { app.session.drop(entry) },
-                                onDelete = { app.session.requestDelete(entry) },
-                                embedded = true,
-                                playingIndex = items.getOrNull(playlistPos.intValue)?.let { fileOf(it)?.second?.index },
-                            )
+                                ui.deleteRequest?.takeIf { it.key == detailKey }?.let { req ->
+                                    DeleteDialog(
+                                        title = req.title,
+                                        onKeepFiles = {
+                                            app.session.closeFiles()
+                                            close()
+                                            app.session.deleteKeep()
+                                        },
+                                        onEraseFiles = {
+                                            app.session.closeFiles()
+                                            close()
+                                            app.session.deleteErase()
+                                        },
+                                        onDismiss = app.session::dismissDelete,
+                                    )
+                                }
+                            }
+                        },
+                    ) { measurables, c ->
+                        val w = c.maxWidth
+                        val h = c.maxHeight
+                        when {
+                            full -> {
+                                val player = measurables[0].measure(androidx.compose.ui.unit.Constraints.fixed(w, h))
+                                layout(w, h) { player.place(0, 0) }
+                            }
+                            tabletSplit -> {
+                                val leftW = (w * 0.60f).toInt().coerceAtLeast(1)
+                                val rightW = (w - leftW).coerceAtLeast(0)
+                                val player = measurables[0].measure(androidx.compose.ui.unit.Constraints.fixed(leftW, h))
+                                val detail = measurables.getOrNull(1)?.measure(androidx.compose.ui.unit.Constraints.fixed(rightW, h))
+                                layout(w, h) {
+                                    player.place(0, 0)
+                                    detail?.place(leftW, 0)
+                                }
+                            }
+                            else -> {
+                                val ph = (w * 9f / 16f).toInt().coerceIn(1, h)
+                                val shown = (ph + shift.floatValue).toInt().coerceIn(0, ph)
+                                val player = measurables[0].measure(androidx.compose.ui.unit.Constraints.fixed(w, ph))
+                                val detail = measurables.getOrNull(1)?.measure(androidx.compose.ui.unit.Constraints.fixed(w, (h - shown).coerceAtLeast(0)))
+                                layout(w, h) {
+                                    player.place(0, shown - ph)
+                                    detail?.place(0, shown)
+                                }
+                            }
                         }
-                        ui.deleteRequest?.takeIf { it.key == detailKey }?.let { req ->
-                            DeleteDialog(
-                                title = req.title,
-                                onKeepFiles = {
-                                    app.session.closeFiles()
-                                    close()
-                                    app.session.deleteKeep()
-                                },
-                                onEraseFiles = {
-                                    app.session.closeFiles()
-                                    close()
-                                    app.session.deleteErase()
-                                },
-                                onDismiss = app.session::dismissDelete,
-                            )
-                        }
-                    }
                     }
                 }
             }
@@ -551,7 +602,10 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                     val stream = if (uri.scheme == "http" || uri.scheme == "https") java.net.URL(uri.toString()).openStream()
                         else if (PlaybackProvider.isOwn(uri)) PlaybackProvider.openInApp(application as WebtorApp, uri)
                         else contentResolver.openInputStream(uri)
-                    stream?.use { input -> file.outputStream().use { input.copyTo(it) } } != null
+                    stream?.use { input ->
+                        val raw = input.readBytes()
+                        file.writeBytes(normalizeSubtitleBytes(raw, name))
+                    } != null
                 }.getOrDefault(false)
                 if (!ok || !alive || episode != playlistPos.intValue) return@forEachIndexed
                 mpvSend { MPVLib.command(arrayOf("sub-add", file.path, if (i == 0 && !kept) "select" else "auto")) }
@@ -591,7 +645,9 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
             "vo" to "null",
             "gpu-context" to "android",
             "opengl-es" to "yes",
-            "hwdec" to "mediacodec,mediacodec-copy,no",
+            // Zero-copy mediacodec (AImageReader) outputs green frames on Android emulators;
+            // keep full hardware decode on real phones and Android TVs.
+            "hwdec" to if (isAndroidEmulator()) "no" else "mediacodec,mediacodec-copy,no",
             "hwdec-codecs" to "all",
             "vd-lavc-film-grain" to "cpu",
             "ao" to "audiotrack,opensles",
@@ -642,22 +698,13 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     }
 
     /**
-     * mpv's config folder with subfont.ttf: a copy of the phone's own sans font
-     * (nothing bundled). Done once; later starts reuse the file.
+     * mpv's config folder with subfont.ttf (bundled Latin/Greek/Cyrillic/Thai)
+     * and any system Thai fonts in fonts/ for explicit ASS style matches.
      */
     private fun subtitleFontDir(): java.io.File {
         val dir = java.io.File(filesDir, "mpv").apply { mkdirs() }
-        val font = java.io.File(dir, "subfont.ttf")
-        if (font.length() > 0L) return dir
-        val fonts = java.io.File("/system/fonts")
-        val pick = listOf("Roboto-Regular.ttf", "NotoSans-Regular.ttf", "DroidSans.ttf", "Roboto-Medium.ttf")
-            .map { java.io.File(fonts, it) }.firstOrNull { it.isFile && it.length() > 0L }
-            ?: fonts.listFiles { f -> f.name.endsWith(".ttf", true) && f.name.contains("Sans", true) }?.firstOrNull()
-            ?: fonts.listFiles { f -> f.name.endsWith(".ttf", true) }?.firstOrNull()
-        if (pick != null) runCatching {
-            val tmp = java.io.File(dir, "subfont.ttf.tmp")
-            pick.copyTo(tmp, overwrite = true)
-            tmp.renameTo(font)
+        runCatching {
+            installSubtitleFonts(dir, { assets.open("subfont.ttf") })
         }.onFailure { android.util.Log.w("webtor-player", "No subtitle font", it) }
         return dir
     }
@@ -1247,10 +1294,14 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     }
 
 
+    @OptIn(ExperimentalFoundationApi::class)
     @Composable
     private fun PlayerScreen(surface: (Context) -> SurfaceView, onBack: () -> Unit, compact: Boolean = false) {
+        val tv = LocalIsTv.current
         var controls by remember { mutableStateOf(true) }
         var touchTick by remember { mutableIntStateOf(0) }
+        val rootFocus = remember { FocusRequester() }
+        val playFocus = remember { FocusRequester() }
         var sliderDragging by remember { mutableStateOf(false) }
         var sliderValue by remember { mutableFloatStateOf(0f) }
         var popup by remember { mutableStateOf<String?>(null) }
@@ -1319,9 +1370,79 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         }
         fun endScrub() { scrubOrigin = null; popup = null; popupSub = null }
 
+        LaunchedEffect(controls, trackSheet, nextCard.value) {
+            if (!tv) return@LaunchedEffect
+            if (controls && trackSheet == null && nextCard.value == null) {
+                runCatching { playFocus.requestFocus() }
+            } else if (!controls && trackSheet == null && nextCard.value == null) {
+                runCatching { rootFocus.requestFocus() }
+            }
+        }
+
         // Loading: waiting for data while playing, for the length, or for a seek (paused or not).
         val spinning = wait.spinning(paused = isPaused, scrubbing = scrubOrigin != null || sliderDragging)
-        Box(Modifier.fillMaxSize().background(Color.Black)) {
+        Box(
+            Modifier.fillMaxSize()
+                .background(Color.Black)
+                .focusRequester(rootFocus)
+                .focusable()
+                .onPreviewKeyEvent { ev ->
+                    if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                    touchTick++
+                    when (ev.key) {
+                        Key.MediaPlayPause -> { togglePause(); controls = true; true }
+                        Key.MediaPlay -> { if (isPaused) togglePause(); controls = true; true }
+                        Key.MediaPause -> { if (!isPaused) togglePause(); controls = true; true }
+                        Key.MediaStop -> { onBack(); true }
+                        Key.MediaRewind -> {
+                            seekBy(-PlayerGestures.SKIP_SECONDS)
+                            skipSide = -1; skipTotal += PlayerGestures.SKIP_SECONDS; skipTick++
+                            true
+                        }
+                        Key.MediaFastForward -> {
+                            seekBy(PlayerGestures.SKIP_SECONDS)
+                            skipSide = 1; skipTotal += PlayerGestures.SKIP_SECONDS; skipTick++
+                            true
+                        }
+                        Key.MediaNext -> { next(); true }
+                        Key.MediaPrevious -> { previous(); true }
+                        Key.Captions, Key.C -> { trackSheet = "sub"; controls = false; true }
+                        else -> {
+                            if (trackSheet != null || nextCard.value != null) {
+                                false
+                            } else if (!controls) {
+                                when (ev.key) {
+                                    Key.DirectionCenter, Key.Enter, Key.NumPadEnter, Key.Spacebar -> {
+                                        togglePause(); controls = true; true
+                                    }
+                                    Key.DirectionLeft -> {
+                                        seekBy(-PlayerGestures.SKIP_SECONDS)
+                                        skipSide = -1; skipTotal += PlayerGestures.SKIP_SECONDS; skipTick++
+                                        true
+                                    }
+                                    Key.DirectionRight -> {
+                                        seekBy(PlayerGestures.SKIP_SECONDS)
+                                        skipSide = 1; skipTotal += PlayerGestures.SKIP_SECONDS; skipTick++
+                                        true
+                                    }
+                                    Key.DirectionUp, Key.DirectionDown, Key.Menu -> {
+                                        controls = true; true
+                                    }
+                                    else -> false
+                                }
+                            } else {
+                                when (ev.key) {
+                                    Key.Spacebar -> { togglePause(); true }
+                                    Key.Back, Key.Escape -> {
+                                        if (tv) { controls = false; true } else false
+                                    }
+                                    else -> false
+                                }
+                            }
+                        }
+                    }
+                },
+        ) {
             AndroidView(factory = surface, modifier = Modifier.fillMaxSize())
 
             if (inPip.value) return@Box
@@ -1487,8 +1608,8 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                         .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.8f)))))
 
                     // Top: back and title only.
-                    Row(Modifier.fillMaxWidth().padding(horizontal = if (compact) 4.dp else 24.dp, vertical = if (compact) 0.dp else 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = onBack) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = if (compact) 4.dp else if (tv) 40.dp else 24.dp, vertical = if (compact) 0.dp else if (tv) 18.dp else 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = onBack, modifier = Modifier.tvFocusRing(shape = CircleShape, focusedColor = Color.White)) {
                             if (compact || pageMode) Icon(Icons.Filled.KeyboardArrowDown, if (compact) "Back" else "Exit full screen",
                                 tint = Color.White, modifier = Modifier.size(30.dp))
                             else Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Color.White, modifier = Modifier.size(iconSize))
@@ -1502,31 +1623,31 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                             if (info.isNotEmpty()) Text(info, color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.labelMedium,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        IconButton(onClick = { trackSheet = "audio"; controls = false }) {
+                        IconButton(onClick = { trackSheet = "audio"; controls = false }, modifier = Modifier.tvFocusRing(shape = CircleShape, focusedColor = Color.White)) {
                             Icon(Icons.Filled.Audiotrack, "Audio", tint = Color.White, modifier = Modifier.size(iconSize))
                         }
-                        IconButton(onClick = { trackSheet = "sub"; controls = false }) {
+                        IconButton(onClick = { trackSheet = "sub"; controls = false }, modifier = Modifier.tvFocusRing(shape = CircleShape, focusedColor = Color.White)) {
                             Icon(Icons.Filled.Subtitles, "Subtitles", tint = Color.White, modifier = Modifier.size(iconSize))
                         }
-                        // Tap: next aspect. Hold: pick from a list, like audio and subtitles.
+                        // Tap / D-pad center: next aspect. Long press: pick from a list, like audio and subtitles.
                         val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
                         if (!compact) Box(
-                            Modifier.size(48.dp).clip(androidx.compose.foundation.shape.CircleShape)
-                                .pointerInput(Unit) {
-                                    detectTapGestures(
-                                        onTap = { cycleAspect(); touchTick++ },
-                                        onLongPress = {
-                                            haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
-                                            trackSheet = "aspect"; controls = false
-                                        },
-                                    )
-                                },
+                            Modifier.size(48.dp)
+                                .tvFocusRing(shape = CircleShape, focusedColor = Color.White)
+                                .clip(CircleShape)
+                                .combinedClickable(
+                                    onClick = { cycleAspect(); touchTick++ },
+                                    onLongClick = {
+                                        haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                                        trackSheet = "aspect"; controls = false
+                                    },
+                                ),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(Icons.Filled.AspectRatio, "Aspect ratio: ${aspect.value.label}. Hold for the list.",
                                 tint = Color.White, modifier = Modifier.size(iconSize))
                         }
-                        if (!compact) IconButton(onClick = { toggleRotationLock(); touchTick++ }) {
+                        if (!compact && !tv) IconButton(onClick = { toggleRotationLock(); touchTick++ }, modifier = Modifier.tvFocusRing(shape = CircleShape, focusedColor = Color.White)) {
                             Icon(
                                 if (rotationLocked.value) Icons.Filled.ScreenLockRotation else Icons.Filled.ScreenRotation,
                                 if (rotationLocked.value) "Unlock rotation" else "Lock rotation",
@@ -1545,16 +1666,16 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                     val at = playlistPos.intValue
                     val gap = when { compact && episodes -> 14.dp; compact -> 40.dp; episodes -> 40.dp; else -> 56.dp }
                     Row(Modifier.align(Alignment.Center), horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.CenterVertically) {
-                        if (episodes) IconButton(onClick = { previous(); touchTick++ }, enabled = at > 0, modifier = Modifier.size(side)) {
+                        if (episodes) IconButton(onClick = { previous(); touchTick++ }, enabled = at > 0, modifier = Modifier.size(side).tvFocusRing(shape = CircleShape, focusedColor = Color.White)) {
                             Icon(Icons.Filled.SkipPrevious, "Previous episode", tint = Color.White.copy(alpha = if (at > 0) 1f else 0.35f),
                                 modifier = Modifier.size(sideIcon))
                         }
-                        IconButton(onClick = { seekBy(-10); touchTick++ }, modifier = Modifier.size(side)) {
+                        IconButton(onClick = { seekBy(-10); touchTick++ }, modifier = Modifier.size(side).tvFocusRing(shape = CircleShape, focusedColor = Color.White)) {
                             Icon(Icons.Filled.Replay10, "Back 10 seconds", tint = Color.White, modifier = Modifier.size(sideIcon))
                         }
                         androidx.compose.material3.FilledTonalIconButton(
                             onClick = { togglePause(); touchTick++ },
-                            modifier = Modifier.size(mid),
+                            modifier = Modifier.size(mid).focusRequester(playFocus).tvFocusRing(shape = CircleShape, focusedColor = Color.White),
                             colors = androidx.compose.material3.IconButtonDefaults.filledTonalIconButtonColors(
                                 containerColor = Color.Black.copy(alpha = 0.4f), contentColor = Color.White),
                         ) {
@@ -1564,10 +1685,10 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                                 else -> Icon(Icons.Filled.Pause, "Pause", modifier = Modifier.size(midIcon))
                             }
                         }
-                        IconButton(onClick = { seekBy(10); touchTick++ }, modifier = Modifier.size(side)) {
+                        IconButton(onClick = { seekBy(10); touchTick++ }, modifier = Modifier.size(side).tvFocusRing(shape = CircleShape, focusedColor = Color.White)) {
                             Icon(Icons.Filled.Forward10, "Forward 10 seconds", tint = Color.White, modifier = Modifier.size(sideIcon))
                         }
-                        if (episodes) IconButton(onClick = { next(); touchTick++ }, enabled = at < items.size - 1, modifier = Modifier.size(side)) {
+                        if (episodes) IconButton(onClick = { next(); touchTick++ }, enabled = at < items.size - 1, modifier = Modifier.size(side).tvFocusRing(shape = CircleShape, focusedColor = Color.White)) {
                             Icon(Icons.Filled.SkipNext, "Next episode", tint = Color.White.copy(alpha = if (at < items.size - 1) 1f else 0.35f),
                                 modifier = Modifier.size(sideIcon))
                         }
@@ -1575,7 +1696,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 
                     // Bottom: time, seek bar, then actions.
                     Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().then(
-                        if (compact) Modifier.padding(horizontal = 8.dp) else Modifier.padding(start = 32.dp, end = 32.dp, top = 14.dp, bottom = 28.dp))) {
+                        if (compact) Modifier.padding(horizontal = 8.dp) else Modifier.padding(start = if (tv) 48.dp else 32.dp, end = if (tv) 48.dp else 32.dp, top = 14.dp, bottom = if (tv) 32.dp else 28.dp))) {
                         val shown = when {
                             sliderDragging -> sliderValue.toDouble()
                             else -> pendingSeek ?: pos
@@ -1591,7 +1712,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                                 maxLines = 1)
                             Spacer(Modifier.weight(1f))
                             // Small window, then full screen in/out, side by side.
-                            if (Build.VERSION.SDK_INT >= 26) IconButton(onClick = { controls = false; enterPip() },
+                            if (Build.VERSION.SDK_INT >= 26 && !tv) IconButton(onClick = { controls = false; enterPip() },
                                 modifier = Modifier.size(if (compact) 40.dp else 44.dp)) {
                                 Icon(Icons.Filled.PictureInPictureAlt, "Picture in picture", tint = Color.White,
                                     modifier = Modifier.size(if (compact) 24.dp else 27.dp))
@@ -1612,6 +1733,15 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                             onDragEnd = {
                                 pendingSeek = sliderValue.toDouble()
                                 seekTo(sliderValue.toDouble()); sliderDragging = false; endScrub(); touchTick++
+                            },
+                            onStepSeek = { deltaSeconds ->
+                                if (dur > 0) {
+                                    val target = ((pendingSeek ?: pos) + deltaSeconds).coerceIn(0.0, dur)
+                                    pendingSeek = target
+                                    prefetchFor(target, dur)
+                                    seekTo(target)
+                                    touchTick++
+                                }
                             },
                         )
                     }
@@ -1640,8 +1770,8 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Spacer(Modifier.height(if (compact) 4.dp else 10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(onClick = { nextCard.value = null; controls = true }) { Text("Cancel", color = Color.White) }
-                        androidx.compose.material3.Button(onClick = { switchTo(upNext) }) {
+                        TextButton(onClick = { nextCard.value = null; controls = true }, modifier = Modifier.tvFocusRing(shape = RoundedCornerShape(20.dp), focusedColor = Color.White)) { Text("Cancel", color = Color.White) }
+                        androidx.compose.material3.Button(onClick = { switchTo(upNext) }, modifier = Modifier.tvFocusRing(shape = RoundedCornerShape(20.dp), focusedColor = Color.White)) {
                             Icon(Icons.Filled.SkipNext, null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("Play now")
@@ -1772,12 +1902,29 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
      * what was played. Download progress is shown as a number below it.
      */
     @Composable
-    private fun SeekBar(fraction: Float, cachedFraction: Float, onDrag: (Float) -> Unit, onDragEnd: () -> Unit) {
+    private fun SeekBar(
+        fraction: Float,
+        cachedFraction: Float,
+        onDrag: (Float) -> Unit,
+        onDragEnd: () -> Unit,
+        onStepSeek: (Int) -> Unit = {},
+    ) {
         var active by remember { mutableStateOf(false) }
         val drag by rememberUpdatedState(onDrag)
         val dragEnd by rememberUpdatedState(onDragEnd)
+        val stepSeek by rememberUpdatedState(onStepSeek)
         Canvas(
             Modifier.fillMaxWidth().height(40.dp)
+                .tvFocusRing(shape = RoundedCornerShape(8.dp), scaleOnFocus = 1.0f, focusedColor = Color.White)
+                .focusable()
+                .onKeyEvent { ev ->
+                    if (ev.type != KeyEventType.KeyDown) return@onKeyEvent false
+                    when (ev.key) {
+                        Key.DirectionLeft -> { stepSeek(-15); true }
+                        Key.DirectionRight -> { stepSeek(15); true }
+                        else -> false
+                    }
+                }
                 .pointerInput(Unit) {
                     // One handler for tap and drag: the finger may leave the thin bar
                     // (up or down) and the seek still follows it and lands on release.
@@ -1854,6 +2001,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                             }
                             Row(
                                 Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                                    .tvFocusRing(shape = RoundedCornerShape(14.dp), scaleOnFocus = 1.01f)
                                     .background(if (t.selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
                                     .clickable(onClick = pick).padding(horizontal = 6.dp, vertical = 2.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1881,3 +2029,96 @@ private fun clock(seconds: Double): String = PlayerGestures.clock(seconds)
 
 /** The few settings the player's theme needs, so it skips every other state change. */
 private data class Look(val dark: Boolean, val theme: AppTheme, val reduced: Boolean, val dynamic: Boolean)
+
+private const val SUBFONT_VERSION = "2"
+private val TEXT_SUBTITLE_EXTS = setOf("srt", "ass", "ssa", "vtt", "smi", "sub")
+private val THAI_NAME_REGEX = Regex("""(^|[^a-zA-Z])(th|tha|thai)([^a-zA-Z]|$)""", RegexOption.IGNORE_CASE)
+
+/**
+ * Installs the bundled subfont.ttf (updating older unversioned installs) and copies any
+ * system Thai fonts into mpv's fonts/ directory for explicit ASS style matching.
+ */
+internal fun installSubtitleFonts(
+    mpvDir: java.io.File,
+    openSubfontAsset: () -> java.io.InputStream?,
+    systemFontsDir: java.io.File = java.io.File("/system/fonts"),
+) {
+    mpvDir.mkdirs()
+    val font = java.io.File(mpvDir, "subfont.ttf")
+    val stamp = java.io.File(mpvDir, "subfont.version")
+    val currentVersion = runCatching { stamp.readText().trim() }.getOrNull()
+    if (!font.isFile || font.length() == 0L || currentVersion != SUBFONT_VERSION) {
+        val tmp = java.io.File(mpvDir, "subfont.ttf.tmp")
+        var installed = false
+        runCatching {
+            openSubfontAsset()?.use { input ->
+                tmp.outputStream().use { input.copyTo(it) }
+                if (tmp.length() > 0L && tmp.renameTo(font)) installed = true
+            }
+        }
+        if (!installed) {
+            tmp.delete()
+            val pick = listOf("Roboto-Regular.ttf", "NotoSans-Regular.ttf", "DroidSans.ttf", "Roboto-Medium.ttf")
+                .map { java.io.File(systemFontsDir, it) }.firstOrNull { it.isFile && it.length() > 0L }
+                ?: systemFontsDir.listFiles { f -> f.name.endsWith(".ttf", true) && f.name.contains("Sans", true) }?.firstOrNull()
+                ?: systemFontsDir.listFiles { f -> f.name.endsWith(".ttf", true) }?.firstOrNull()
+            if (pick != null) {
+                pick.copyTo(tmp, overwrite = true)
+                if (tmp.length() > 0L && tmp.renameTo(font)) installed = true
+            }
+        }
+        if (installed) runCatching { stamp.writeText(SUBFONT_VERSION) }
+    }
+
+    val fontsDir = java.io.File(mpvDir, "fonts").apply { mkdirs() }
+    val thaiFonts = systemFontsDir.listFiles { f ->
+        f.isFile && f.length() > 0L && f.name.contains("Thai", ignoreCase = true) &&
+            (f.name.endsWith(".ttf", ignoreCase = true) || f.name.endsWith(".otf", ignoreCase = true))
+    }.orEmpty()
+    for (src in thaiFonts) {
+        val dst = java.io.File(fontsDir, src.name)
+        if (!dst.isFile || dst.length() != src.length()) {
+            runCatching {
+                val tmp = java.io.File(fontsDir, "${src.name}.tmp")
+                src.copyTo(tmp, overwrite = true)
+                tmp.renameTo(dst)
+            }
+        }
+    }
+}
+
+/**
+ * Converts legacy Windows-874 / TIS-620 Thai text subtitles to UTF-8 because Android's
+ * libmpv is built with iconv disabled. Already-valid UTF-8 and non-Thai files pass through.
+ */
+internal fun normalizeSubtitleBytes(
+    bytes: ByteArray,
+    fileName: String,
+    localeLanguage: String = java.util.Locale.getDefault().language,
+): ByteArray {
+    if (bytes.isEmpty()) return bytes
+    val ext = fileName.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT)
+    if (ext !in TEXT_SUBTITLE_EXTS) return bytes
+    val isUtf8 = runCatching {
+        Charsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+            .decode(java.nio.ByteBuffer.wrap(bytes))
+        true
+    }.getOrDefault(false)
+    if (isUtf8) return bytes
+
+    val maybeThai = localeLanguage.equals("th", ignoreCase = true) || THAI_NAME_REGEX.containsMatchIn(fileName)
+    if (!maybeThai) return bytes
+
+    val charsetName = listOf("windows-874", "x-windows-874", "TIS-620")
+        .firstOrNull { java.nio.charset.Charset.isSupported(it) } ?: return bytes
+    return runCatching {
+        val decoded = java.nio.charset.Charset.forName(charsetName).newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+            .decode(java.nio.ByteBuffer.wrap(bytes))
+            .toString()
+        decoded.toByteArray(Charsets.UTF_8)
+    }.getOrDefault(bytes)
+}

@@ -60,13 +60,19 @@ fun PrepareScreen(
     val insufficientSpace = storageKnown && freeBytes < selectedSize
     val canChoose = ready && !draft.busy && draft.selected.isNotEmpty()
     val canStart = canChoose && (directPlayDefault || !insufficientSpace)
+    val isTv = LocalIsTv.current
+    val horizontalPad = if (isTv) 48.dp else 20.dp
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
+                modifier = if (isTv) Modifier.padding(horizontal = 28.dp, vertical = 8.dp) else Modifier,
                 title = { Text("Choose files", style = MaterialTheme.typography.titleLarge) },
                 navigationIcon = {
-                    IconButton(onClick = onCancel) {
+                    IconButton(
+                        onClick = onCancel,
+                        modifier = Modifier.tvFocusRing(shape = androidx.compose.foundation.shape.CircleShape),
+                    ) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
@@ -85,7 +91,7 @@ fun PrepareScreen(
                 Column(
                     Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                        .padding(horizontal = horizontalPad, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (insufficientSpace) {
@@ -96,20 +102,41 @@ fun PrepareScreen(
                         )
                     }
                     draft.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                    Button(
-                        onClick = if (directPlayDefault) onDirectPlay else onStart,
-                        enabled = canStart,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp),
-                    ) {
-                        Text(if (directPlayDefault) "Watch now (Direct Play)" else "Save for offline (Download)", maxLines = 1)
+                    val primaryButton: @Composable (Modifier) -> Unit = { mod ->
+                        Button(
+                            onClick = if (directPlayDefault) onDirectPlay else onStart,
+                            enabled = canStart,
+                            modifier = mod
+                                .heightIn(min = 48.dp)
+                                .tvFocusRing(shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp)),
+                        ) {
+                            Text(if (directPlayDefault) "Watch now (Direct Play)" else "Save for offline (Download)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
-                    OutlinedButton(
-                        onClick = if (directPlayDefault) onStart else onDirectPlay,
-                        enabled = canChoose && (!directPlayDefault || !insufficientSpace),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text(if (directPlayDefault) "Save for offline (Download full files)" else "Watch now (Direct Play · stream without saving)") }
+                    val secondaryButton: @Composable (Modifier) -> Unit = { mod ->
+                        OutlinedButton(
+                            onClick = if (directPlayDefault) onStart else onDirectPlay,
+                            enabled = canChoose && (!directPlayDefault || !insufficientSpace),
+                            modifier = mod
+                                .heightIn(min = 48.dp)
+                                .tvFocusRing(shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp)),
+                        ) {
+                            Text(
+                                if (directPlayDefault) "Save for offline (Download)" else "Watch now (Direct Play)",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (isTv || isTabletScreen()) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            primaryButton(Modifier.weight(1f))
+                            secondaryButton(Modifier.weight(1f))
+                        }
+                    } else {
+                        primaryButton(Modifier.fillMaxWidth())
+                        secondaryButton(Modifier.fillMaxWidth())
+                    }
                 }
             }
         },
@@ -141,7 +168,7 @@ fun PrepareScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
-            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+            contentPadding = PaddingValues(horizontal = horizontalPad, vertical = 8.dp),
         ) {
             item { DraftVideoPreview(draft) }
             item {
@@ -169,8 +196,8 @@ fun PrepareScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.padding(top = 4.dp, bottom = 4.dp),
                     ) {
-                        TextButton(onClick = onSelectAll) { Text("Select all") }
-                        TextButton(onClick = onSelectNone) { Text("Select none") }
+                        TextButton(onClick = onSelectAll, modifier = Modifier.tvFocusRing(shape = androidx.compose.foundation.shape.RoundedCornerShape(20.dp))) { Text("Select all") }
+                        TextButton(onClick = onSelectNone, modifier = Modifier.tvFocusRing(shape = androidx.compose.foundation.shape.RoundedCornerShape(20.dp))) { Text("Select none") }
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 }
@@ -188,8 +215,9 @@ private fun FileRow(file: TorrentFile, checked: Boolean, onToggle: () -> Unit) {
         Modifier
             .fillMaxWidth()
             .heightIn(min = 56.dp)
+            .tvFocusRing(shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp), scaleOnFocus = 1.01f)
             .toggleable(value = checked, role = Role.Checkbox, onValueChange = { onToggle() })
-            .padding(vertical = 8.dp),
+            .padding(horizontal = 8.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {

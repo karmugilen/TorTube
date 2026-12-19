@@ -19,6 +19,7 @@
 </p>
 
 <p align="center">
+  <a href="https://play.google.com/store/apps/details?id=torrentplayer.app"><img src="https://play.google.com/intl/en_us/badges/static/images/badges/en_badge_web_generic.png" height="64" alt="Get it on Google Play"></a>
   <a href="https://f-droid.org/packages/webtor.app/"><img src="https://fdroid.gitlab.io/artwork/badge/get-it-on.png" height="64" alt="Get it on F-Droid"></a>
   <a href="https://github.com/karmugilen/torrent-player/releases/latest"><img src="https://raw.githubusercontent.com/Kunzisoft/Github-badge/main/get-it-on-github.png" height="64" alt="Get it on GitHub"></a>
   <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/karmugilen/torrent-player"><img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png" height="64" alt="Get it on Obtainium"></a>
@@ -112,17 +113,18 @@
 
 | Source | Link |
 | --- | --- |
+| Google Play | [play.google.com/store/apps/details?id=torrentplayer.app](https://play.google.com/store/apps/details?id=torrentplayer.app) |
 | F-Droid | [f-droid.org/packages/webtor.app](https://f-droid.org/packages/webtor.app/) |
 | GitHub | [Latest release APK](https://github.com/karmugilen/torrent-player/releases/latest) |
 | Obtainium | [Add to Obtainium](https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/karmugilen/torrent-player) for automatic updates from GitHub |
 
-Both are signed with the same key (`CN=Torrent Player`), so either one updates the other in place.
+F-Droid and GitHub builds are signed with the same key (`CN=Torrent Player`), so either one updates the other in place.
 
 ```bash
 adb install -r torrent-player-2.7.0.apk
 ```
 
-- Package: `webtor.app` (arm64-v8a)
+- Package: `webtor.app` (F-Droid and GitHub) / `torrentplayer.app` (Google Play), arm64-v8a
 - Requires Android 8.0 (API 26) or newer; targets Android 16 (API 36) with 16 KB page support.
 
 ### Install on your computer
@@ -190,7 +192,7 @@ Torrent Player next to [LibreTorrent](https://github.com/proninyaroslav/libretor
 | Download scheduling | ❌ | ✅ | ❌ | ❌ |
 | IP filtering | ❌ | ✅ | ❌ | ❌ |
 | Tracker / peer proxy | ❌ | ✅ | ✅ | ❌ |
-| Android TV | ❌ | ✅ | ✅ | ✅ |
+| Android TV | ✅ | ✅ | ✅ | ✅ |
 | Cast / DLNA / UPnP media server | ❌ | ❌ | ✅ | ❌ |
 | 35+ UI languages | ❌ | ✅ | ❌ | ❌ |
 | Remote control of a PC/NAS client | ❌ | ❌ | ❌ | ✅ |
@@ -345,7 +347,7 @@ BitTorrent is a legal technology used to share Linux distributions, open films, 
 
 ---
 
-## Contributing and support
+## Contributing
 
 - **Found a bug or want a feature?** [Open an issue](https://github.com/karmugilen/torrent-player/issues/new). Include your Android version, phone model and, if possible, the magnet of a legal test torrent.
 - **Pull requests are welcome.** Run the tests in [Building from source](#building-from-source) first.
@@ -357,6 +359,8 @@ BitTorrent is a legal technology used to share Linux distributions, open films, 
 
 Full notes are on [GitHub Releases](https://github.com/karmugilen/torrent-player/releases).
 
+- **2.8.1**: Thai subtitles in the built-in player (bundled Roboto + Noto Sans Thai font, ASS Thai fonts, Windows-874 / TIS-620 conversion). Thanks to attajak.
+- **2.8.0**: Android TV / Google TV (Leanback, D-pad, overscan-safe layout), tablet split-screen player, optional Tracker DNS, Wi-Fi-only seeding on by default.
 - **2.7.0**: Settings hub → subpages with grouped Playback / Appearance / Storage / Seeding. New installs seed **2× for 3 hours** (∞ and Forever available); Wi‑Fi-only seeding defaults off; unlimited upload while downloading. Details: Delete near the player, tap a video row to play; Big/Small home. **Desktop:** smooth touchpad scrolling, swarm map, library filters, PiP, engine restart and download notifications (Linux / Windows / macOS).
 - **2.6.0**: Home cards show **3 real keyframe pictures** (swipe to browse, tap to play) fetched before download. Direct Play **pauses when you close the player**. Player: subtitles you pick show, seek bar keeps seeking off the thin bar, small player shows buffer, Fit renamed Best fit. Engine keeps video index and picture pieces across restarts; force-stop subtitle crash fixed.
 - **2.5.1**: AMOLED black theme (default); quieter hold-for-speed pill; Left off follows PiP.
