@@ -149,8 +149,8 @@ android {
         applicationId = providers.gradleProperty("webtor.applicationId").getOrElse("com.karmugilen.tortube")
         minSdk = 26
         targetSdk = 36
-        versionCode = 115
-        versionName = "2.8.1"
+        versionCode = 1
+        versionName = "1.0.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters.add("arm64-v8a")

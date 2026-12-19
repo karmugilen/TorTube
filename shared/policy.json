@@ -30,7 +30,7 @@
 
     "darkTheme": { "default": true, "visible": true, "group": "appearance", "label": "Dark mode", "platforms": ["android"] },
     "appTheme": { "default": "AMOLED", "visible": true, "group": "appearance", "label": "Palette", "options": ["AMOLED", "AERO", "ANTIQUITY", "RETRO", "WADA"], "optionLabels": ["AMOLED black", "Aero", "Antiquity", "Retro", "Wada"], "platforms": ["android"] },
-    "dynamicColors": { "default": false, "visible": true, "group": "appearance", "label": "Wallpaper colors", "platforms": ["android"] },
+    "dynamicColors": { "default": true, "visible": true, "group": "appearance", "label": "Wallpaper colors", "platforms": ["android"] },
     "reducedEffects": { "default": false, "visible": true, "group": "appearance", "label": "Reduce motion", "platforms": ["android"] }
   },
 

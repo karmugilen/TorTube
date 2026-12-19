@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108">
+  <defs>
+    <linearGradient id="red" x1="34" y1="28" x2="82" y2="80" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FF7A6B"/>
+      <stop offset="0.5" stop-color="#F43F3F"/>
+      <stop offset="1" stop-color="#B91C1C"/>
+    </linearGradient>
+  </defs>
+  <!-- TorTube: rounded red play mark. Kept inside the 66% adaptive safe zone. -->
+  <path d="M40 33 L40 75 L77 54 Z" fill="url(#red)" stroke="url(#red)" stroke-width="9" stroke-linejoin="round"/>
+  <!-- three peer dots: the swarm the video streams from -->
+  <circle cx="30" cy="42" r="3.2" fill="#FF8A7A"/>
+  <circle cx="27" cy="54" r="3.2" fill="#F43F3F"/>
+  <circle cx="30" cy="66" r="3.2" fill="#C62828"/>
+</svg>

@@ -84,7 +84,7 @@ class ThemeTest {
         val state = UiState()
         assertEquals(AppTheme.AMOLED, state.appTheme)
         assertTrue(state.darkTheme)
-        assertFalse(state.dynamicColors) // wallpaper colors would replace the black palette
+        assertTrue(state.dynamicColors) // wallpaper colors by default; the black palette is the fallback
         val black = androidx.compose.ui.graphics.Color.Black
         val dark = themeColorScheme(AppTheme.AMOLED, dark = true)
         assertEquals(black, dark.background)

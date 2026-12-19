@@ -25,12 +25,12 @@ val LocalReducedEffects = compositionLocalOf { false }
 
 // --- 0. AMOLED THEME (default) ---
 // Pure black background and surfaces so OLED pixels switch off; cards and
-// sheets sit on near-black greys so they stay visible. Neutral white accent.
+// sheets sit on near-black greys so they stay visible. TorTube accent colour (matches the logo).
 private val AmoledDarkColors = darkColorScheme(
-    primary = Color(0xFFE6E6E6),
-    onPrimary = Color(0xFF000000),
-    primaryContainer = Color(0xFF2A2A2A),
-    onPrimaryContainer = Color(0xFFF2F2F2),
+    primary = Color(0xFFFF6B6B),
+    onPrimary = Color(0xFF2B0000),
+    primaryContainer = Color(0xFF5C1414),
+    onPrimaryContainer = Color(0xFFFFDAD6),
     inversePrimary = Color(0xFF3A3A3A),
     secondary = Color(0xFFBDBDBD),
     onSecondary = Color(0xFF000000),
@@ -66,10 +66,10 @@ private val AmoledDarkColors = darkColorScheme(
 )
 
 private val AmoledLightColors = lightColorScheme(
-    primary = Color(0xFF1A1A1A),
+    primary = Color(0xFFC62828),
     onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFE0E0E0),
-    onPrimaryContainer = Color(0xFF000000),
+    primaryContainer = Color(0xFFFFDAD6),
+    onPrimaryContainer = Color(0xFF410002),
     secondary = Color(0xFF424242),
     onSecondary = Color(0xFFFFFFFF),
     secondaryContainer = Color(0xFFE6E6E6),

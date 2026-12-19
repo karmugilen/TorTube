@@ -905,7 +905,12 @@ private fun AboutSection() {
             onClick = { runCatching { uri.openUri(NOTICES_URL) } },
         )
         GroupDivider()
-        SettingRow(title = "Version", supporting = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+        SettingRow(
+            title = "Version",
+            supporting = "${androidx.compose.ui.res.stringResource(R.string.app_name)} ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+        )
+        GroupDivider()
+        SettingRow(title = "Based on", supporting = "Torrent Player 2.8.1")
     }
 }
 
