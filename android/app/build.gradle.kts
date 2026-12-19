@@ -144,7 +144,7 @@ android {
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
-        // This app ships as webtor.tortube (separate app based on Torrent Player 2.7.2).
+        // This app ships as webtor.tortube (separate app based on Torrent Player 2.8.1).
         // scripts/play-bundle.sh may override it with -Pwebtor.applicationId.
         applicationId = providers.gradleProperty("webtor.applicationId").getOrElse("webtor.tortube")
         minSdk = 26
