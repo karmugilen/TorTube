@@ -629,8 +629,9 @@ fun SearchScreen(
                         }
                     }
 
-                        // Compact video-category + Filters pill row (only shown when results are active)
+                        // Compact video-category + Filters pill row (personal build only; public has no category indexers)
                         if (activeQuery.isNotEmpty()) {
+                            if (kar.tortube.BuildConfig.PERSONAL) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -678,6 +679,7 @@ fun SearchScreen(
                                         .height(32.dp)
                                         .tvFocusRing(shape = RoundedCornerShape(8.dp)),
                                 )
+                            }
                             }
 
                             // Active media filter pills (1-tap clear)
@@ -908,9 +910,9 @@ fun SearchScreen(
                     ) {
                         val statusText = when {
                             isLoading && progress.totalProviders > 0 ->
-                                "${visibleTorrents.size} videos · ${progress.completedProviders}/${progress.totalProviders} sources"
+                                "${visibleTorrents.size} ${if (visibleTorrents.size == 1) "result" else "results"} · ${progress.completedProviders}/${progress.totalProviders} sources"
                             isLoading -> "Searching…"
-                            else -> "${visibleTorrents.size} videos"
+                            else -> "${visibleTorrents.size} ${if (visibleTorrents.size == 1) "result" else "results"}"
                         }
                         Text(
                             statusText,
@@ -920,6 +922,28 @@ fun SearchScreen(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
+
+                        if (!kar.tortube.BuildConfig.PERSONAL) {
+                            FilterChip(
+                                selected = activeFilterCount > 0,
+                                onClick = { showFilterSheet = true },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Default.FilterList,
+                                        contentDescription = "Filters",
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        if (activeFilterCount > 0) "Filters ($activeFilterCount)" else "Filters",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = if (activeFilterCount > 0) FontWeight.Bold else FontWeight.Normal,
+                                    )
+                                },
+                                modifier = Modifier.height(30.dp),
+                            )
+                        }
 
                         // Provider filter dropdown
                         if (availableProviders.size > 1) {
