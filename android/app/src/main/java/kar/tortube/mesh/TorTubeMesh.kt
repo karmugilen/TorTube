@@ -2016,7 +2016,7 @@ class TorTubeMesh(context: Context) {
                 val card = parseCardJson(obj) ?: return
                 if (isBlocked(card.infoHash)) return
                 if (BuildConfig.PERSONAL && !card.hasThumbnail()) return
-                if (MediaMetadataParser.isNsfw(card.title) || !MediaMetadataParser.isLikelyVideo(card.title)) return
+                if ((BuildConfig.PERSONAL && MediaMetadataParser.isNsfw(card.title)) || !MediaMetadataParser.isLikelyVideo(card.title)) return
                 val hCount = recordHolder(card.infoHash, remotePeerId, System.currentTimeMillis())
                 val advertisedPieces = obj["sp"]?.jsonPrimitive?.content
                     ?.split(',')
@@ -2108,7 +2108,7 @@ class TorTubeMesh(context: Context) {
                 val matches = cardMap.values
                     .filter { c ->
                         !isBlocked(c.infoHash) &&
-                            !MediaMetadataParser.isNsfw(c.title) &&
+                            (!BuildConfig.PERSONAL || !MediaMetadataParser.isNsfw(c.title)) &&
                             tokens.all { it in normalizeSearchText(c.title) }
                     }
                     .sortedByDescending { (if (it.hasHighResThumb) 10_000L else 0L) + it.watchersCount * 100L + it.holdersCount }
@@ -2137,7 +2137,7 @@ class TorTubeMesh(context: Context) {
             "sres" -> {
                 val reqId = obj["id"]?.jsonPrimitive?.content ?: return
                 val card = parseCardJson(obj) ?: return
-                if (isBlocked(card.infoHash) || MediaMetadataParser.isNsfw(card.title)) return
+                if (isBlocked(card.infoHash) || (BuildConfig.PERSONAL && MediaMetadataParser.isNsfw(card.title))) return
                 recordHolder(card.infoHash, remotePeerId, System.currentTimeMillis())
                 if (!BuildConfig.PERSONAL || card.hasThumbnail()) {
                     mergeRemoteCard(card, sender)
@@ -2475,7 +2475,7 @@ class TorTubeMesh(context: Context) {
      */
     private fun pickDiverseGossipCards(limit: Int): List<MeshVideoCard> {
         val eligible = cardMap.values
-            .filter { (!BuildConfig.PERSONAL || it.hasThumbnail()) && !isBlocked(it.infoHash) && !MediaMetadataParser.isNsfw(it.title) }
+            .filter { (!BuildConfig.PERSONAL || (it.hasThumbnail() && !MediaMetadataParser.isNsfw(it.title))) && !isBlocked(it.infoHash) }
         if (eligible.size <= limit) return eligible
         val hotCount = (limit / 2).coerceAtLeast(2)
         val ranked = eligible.sortedByDescending {
@@ -2587,7 +2587,7 @@ class TorTubeMesh(context: Context) {
      */
     private fun pickWssRotatingCards(limit: Int): List<MeshVideoCard> {
         val eligible = cardMap.values
-            .filter { (!BuildConfig.PERSONAL || it.hasThumbnail()) && !isBlocked(it.infoHash) && !MediaMetadataParser.isNsfw(it.title) }
+            .filter { (!BuildConfig.PERSONAL || (it.hasThumbnail() && !MediaMetadataParser.isNsfw(it.title))) && !isBlocked(it.infoHash) }
             .sortedByDescending { it.watchersCount * 10_000L + it.holdersCount * 2_000L + (it.updatedAtMs / 60_000L) }
         if (eligible.size <= limit) return eligible
         val picked = LinkedHashMap<String, MeshVideoCard>(limit)
@@ -2655,7 +2655,7 @@ class TorTubeMesh(context: Context) {
                 val matches = cardMap.values
                     .filter { c ->
                         !isBlocked(c.infoHash) &&
-                            !MediaMetadataParser.isNsfw(c.title) &&
+                            (!BuildConfig.PERSONAL || !MediaMetadataParser.isNsfw(c.title)) &&
                             tokens.all { it in normalizeSearchText(c.title) }
                     }
                     .sortedByDescending { (if (it.hasHighResThumb) 10_000L else 0L) + it.watchersCount * 100L + it.holdersCount }
@@ -2807,7 +2807,7 @@ class TorTubeMesh(context: Context) {
                 val card = parseCardJson(obj) ?: return
                 if (isBlocked(card.infoHash)) return
                 if (BuildConfig.PERSONAL && !card.hasThumbnail()) return
-                if (MediaMetadataParser.isNsfw(card.title) || !MediaMetadataParser.isLikelyVideo(card.title)) return
+                if ((BuildConfig.PERSONAL && MediaMetadataParser.isNsfw(card.title)) || !MediaMetadataParser.isLikelyVideo(card.title)) return
                 val hCount = recordHolder(card.infoHash, remotePeerId, System.currentTimeMillis())
                 mergeRemoteCard(card.copy(holdersCount = maxOf(card.holdersCount, hCount)), syntheticAddr)
             }
@@ -2845,7 +2845,7 @@ class TorTubeMesh(context: Context) {
                 val matches = cardMap.values
                     .filter { c ->
                         !isBlocked(c.infoHash) &&
-                            !MediaMetadataParser.isNsfw(c.title) &&
+                            (!BuildConfig.PERSONAL || !MediaMetadataParser.isNsfw(c.title)) &&
                             tokens.all { it in normalizeSearchText(c.title) }
                     }
                     .sortedByDescending { (if (it.hasHighResThumb) 10_000L else 0L) + it.watchersCount * 100L + it.holdersCount }
@@ -2861,7 +2861,7 @@ class TorTubeMesh(context: Context) {
             "sres" -> {
                 val reqId = obj["id"]?.jsonPrimitive?.content ?: return
                 val card = parseCardJson(obj) ?: return
-                if (isBlocked(card.infoHash) || MediaMetadataParser.isNsfw(card.title)) return
+                if (isBlocked(card.infoHash) || (BuildConfig.PERSONAL && MediaMetadataParser.isNsfw(card.title))) return
                 recordHolder(card.infoHash, remotePeerId, System.currentTimeMillis())
                 if (!BuildConfig.PERSONAL || card.hasThumbnail()) {
                     mergeRemoteCard(card, syntheticAddr)

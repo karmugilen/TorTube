@@ -122,7 +122,7 @@ class SearchEngine(context: Context) {
         }
     }
 
-    private val _safeMode = MutableStateFlow(if (!BuildConfig.PERSONAL) true else prefs.getBoolean(KEY_SAFE_MODE, true))
+    private val _safeMode = MutableStateFlow(if (!BuildConfig.PERSONAL) false else prefs.getBoolean(KEY_SAFE_MODE, true))
     val safeMode: StateFlow<Boolean> = _safeMode.asStateFlow()
 
     private val _hiddenIds = MutableStateFlow(prefs.getStringSet(KEY_HIDDEN_IDS, emptySet())?.toSet().orEmpty())
