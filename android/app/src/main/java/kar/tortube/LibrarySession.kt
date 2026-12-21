@@ -624,6 +624,80 @@ class LibrarySession(
     }
 
     fun closeSettings() = _ui.update { it.copy(screen = Screen.Library, clearAllConfirm = false) }
+    fun selectTab(tab: MainTab) = _ui.update { it.copy(screen = Screen.Library, activeTab = tab) }
+    fun openSearch() = _ui.update { it.copy(screen = Screen.Library, activeTab = MainTab.Search) }
+    fun closeSearch() = _ui.update {
+        it.copy(screen = Screen.Library, activeTab = if (BuildConfig.PERSONAL) MainTab.Home else MainTab.Search)
+    }
+
+    fun addFromSearch(magnet: String) {
+        val id = magnet.trim()
+        if (id.isEmpty()) return
+        _ui.update { it.copy(screen = Screen.Library) }
+        add(id)
+    }
+
+    fun cancelOpeningStream() {
+        debounceJob?.cancel()
+        prefetchJob?.cancel()
+        val prev = _ui.value.prepare
+        draftGeneration++
+        _ui.update { it.copy(openingStream = null, prepare = null, sourceStatus = null) }
+        if (prev != null && !prev.committed) {
+            scope.launch { runCatching { releasePreparedEngine(prev.engineId) } }
+        }
+    }
+
+    fun streamFromSearch(magnet: String) {
+        val id = magnet.trim()
+        if (id.isEmpty()) return
+        scope.launch {
+            val hash = resolveLibraryHash(id)
+            val existing = hash?.let { h -> _ui.value.library.firstOrNull { it.key.equals(h, true) } }
+            if (existing != null) {
+                _ui.update { it.copy(screen = Screen.Library, addSheetOpen = false, openingStream = null) }
+                play(existing)
+                return@launch
+            }
+            if (commitInProgress || !beginUserWork()) return@launch
+            val displayTitle = runCatching {
+                Uri.parse(id).getQueryParameter("dn")?.takeIf { it.isNotBlank() }
+            }.getOrNull() ?: "Starting video…"
+
+            debounceJob?.cancel()
+            prefetchJob?.cancel()
+            val targetGen = ++draftGeneration
+            _ui.update {
+                it.copy(
+                    addSheetOpen = false,
+                    openingStream = OpeningStream(source = id, title = displayTitle, status = "Connecting to peers…"),
+                    error = null,
+                    sourceStatus = null,
+                )
+            }
+            prefetchJob = scope.launch { addTorrent(id, commit = false) }
+            val ready = withTimeoutOrNull(60_000) {
+                _ui.first { state ->
+                    targetGen != draftGeneration ||
+                        state.openingStream == null ||
+                        (state.prepare?.source == id && state.prepare.torrent?.ready == true) ||
+                        (state.prepare?.source == id && state.prepare.error != null)
+                }
+            }
+            if (targetGen != draftGeneration || _ui.value.openingStream == null) return@launch
+            val prep = ready?.prepare
+            if (prep != null && prep.source == id && prep.torrent?.ready == true && prep.selected.isNotEmpty()) {
+                _ui.update { it.copy(openingStream = null) }
+                startDirectPlay()
+            } else {
+                val err = prep?.error ?: "No peers found yet. Try another result."
+                _ui.update { it.copy(openingStream = null, prepare = null, error = err) }
+                if (prep != null && !prep.committed) {
+                    runCatching { releasePreparedEngine(prep.engineId) }
+                }
+            }
+        }
+    }
     fun setMaxPeers(value: Int) {
         val n = value.coerceIn(8, 500)
         settings.edit().putInt("maxPeers", n).apply()
@@ -1206,7 +1280,10 @@ class LibrarySession(
         if (isShuttingDown.get()) return
         val targets = _ui.value.library.filter { it.key in keys }
         if (targets.isEmpty()) return
-        targets.forEach { cancelRetry(it.key) }
+        targets.forEach {
+            cancelRetry(it.key)
+            (app.applicationContext as? WebtorApp)?.mesh?.stopWatching(it.key)
+        }
         val nextGens = targets.associate { it.key to (it.generation + 1) }
 
         _ui.update { state ->
@@ -1245,6 +1322,12 @@ class LibrarySession(
                             storage.deleteFiles(current.files)
                             if (current.directPlay) storage.deleteStartupCache(current.key)
                         }
+                    } else if (current.directPlay) {
+                        withContext(io) { storage.deleteStartupCache(current.key) }
+                    }
+                    // Clear front/back chunks from P2P relay, while keeping magnet + seed count + JXL thumbnail
+                    (torrentInfoHash(current) ?: current.key).let { hash ->
+                        (app.applicationContext as? WebtorApp)?.mesh?.onLibraryEntryDeleted(hash)
                     }
                     withContext(io) { (app as? WebtorApp)?.thumbnails?.invalidate(current) }
                     withContext(io) { storage.retireTorrent(current.key, targetGen) }
@@ -1517,6 +1600,11 @@ class LibrarySession(
             try {
                 var current = _ui.value.library.find { it.key == entry.key } ?: return@launchCommand
                 if (current.isDeleting) return@launchCommand
+                if (BuildConfig.PERSONAL) {
+                    (app.applicationContext as? WebtorApp)?.let { wt ->
+                        wt.mesh.pulseEntry(current, wt.thumbnails, wt.searchEngine.safeMode.value)
+                    }
+                }
                 val targetIndex = fileIndex ?: pickPlayIndex(current)
                 check(targetIndex != null && (targetIndex in current.selected || completedPlayFile(current, targetIndex) != null)) {
                     "This file was not selected for download."
@@ -1670,6 +1758,7 @@ class LibrarySession(
             return
         }
         cancelRetry(target.key)
+        (app.applicationContext as? WebtorApp)?.mesh?.stopWatching(target.key)
         val nextGen = target.generation + 1
         // Immediately dismiss dialog and render Removing... state synchronously
         _ui.update { state ->
@@ -1702,6 +1791,13 @@ class LibrarySession(
                 // them even when that drop already cleared the engine id.
                 torrentInfoHash(target)?.let { hash ->
                     withContext(io) { runCatching { client.forgetPeerHints(hash) } }
+                }
+                if (target.directPlay) {
+                    withContext(io) { storage.deleteStartupCache(target.key) }
+                }
+                // Clear front/back chunks from P2P relay, while keeping magnet + seed count + JXL thumbnail
+                (torrentInfoHash(target) ?: target.key).let { hash ->
+                    (app.applicationContext as? WebtorApp)?.mesh?.onLibraryEntryDeleted(hash)
                 }
                 withContext(io) { (app as? WebtorApp)?.thumbnails?.invalidate(target) }
                 // Before the entry leaves the list: a re-add from then on takes a newer
@@ -1741,6 +1837,7 @@ class LibrarySession(
             return
         }
         cancelRetry(target.key)
+        (app.applicationContext as? WebtorApp)?.mesh?.stopWatching(target.key)
         val nextGen = target.generation + 1
         // Immediately dismiss dialog and render Removing... state synchronously
         _ui.update { state ->
@@ -1772,6 +1869,10 @@ class LibrarySession(
                     withContext(io) { runCatching { client.forgetPeerHints(hash) } }
                 }
                 withContext(io) { storage.deleteFiles(target.files); if (target.directPlay) storage.deleteStartupCache(target.key) }
+                // Clear front/back chunks from P2P relay, while keeping magnet + seed count + JXL thumbnail
+                (torrentInfoHash(target) ?: target.key).let { hash ->
+                    (app.applicationContext as? WebtorApp)?.mesh?.onLibraryEntryDeleted(hash)
+                }
                 withContext(io) { (app as? WebtorApp)?.thumbnails?.invalidate(target) }
                 // Before the entry leaves the list: a re-add from then on takes a newer
                 // generation, which a later tombstone would wrongly erase on restart.
@@ -2040,7 +2141,10 @@ class LibrarySession(
     }
 
     fun stopAllAndExit(onFinished: (() -> Unit)? = null) {
-        (app as? WebtorApp)?.httpPlaybackLease?.clear()
+        (app.applicationContext as? WebtorApp)?.let { wt ->
+            wt.httpPlaybackLease.clear()
+            wt.mesh.announceOffline()
+        }
         if (isShuttingDown.getAndSet(true)) return
         serviceSuppressed = true
         settings.edit().putBoolean("serviceSuppressed", true).apply()

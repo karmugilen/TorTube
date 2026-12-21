@@ -12,20 +12,58 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.AlertDialog
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ripple
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Whatshot
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -35,6 +73,8 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val vm: MainViewModel by viewModels()
     private val session get() = vm.session
+    private val updateManager by lazy { kar.tortube.update.AppUpdateManager.getInstance(this) }
+    private var showUpdateDialog by mutableStateOf(false)
 
     private var launchedPlaybackUri: String? = null
     /** The page player covers the detail page; once it does, this page switches to the library underneath. */
@@ -64,8 +104,11 @@ class MainActivity : ComponentActivity() {
         outState.putStringArrayList("bookmarkUrisFrom", ArrayList(launchedBookmarkUris.keys))
         outState.putStringArrayList("bookmarkUrisTo", ArrayList(launchedBookmarkUris.values))
         val currentUi = session.ui.value
+        outState.putString("savedActiveTab", currentUi.activeTab.name)
         if (currentUi.screen == Screen.Settings) {
             outState.putString("savedScreen", Screen.Settings.name)
+        } else if (currentUi.screen == Screen.Search) {
+            outState.putString("savedScreen", Screen.Search.name)
         } else if (currentUi.screen == Screen.Files && currentUi.openTorrentKey != null) {
             outState.putString("savedScreen", Screen.Files.name)
             outState.putString("savedOpenKey", currentUi.openTorrentKey)
@@ -99,8 +142,14 @@ class MainActivity : ComponentActivity() {
             .zip(savedInstanceState?.getStringArrayList("bookmarkUrisTo").orEmpty()).toMap()
         val savedScreen = savedInstanceState?.getString("savedScreen")
         val savedOpenKey = savedInstanceState?.getString("savedOpenKey")
+        val savedTab = savedInstanceState?.getString("savedActiveTab")
+        if (savedTab != null) {
+            runCatching { MainTab.valueOf(savedTab) }.getOrNull()?.let(session::selectTab)
+        }
         if (savedScreen == Screen.Settings.name) {
             session.openSettings()
+        } else if (savedScreen == Screen.Search.name) {
+            session.openSearch()
         }
         lifecycleScope.launch {
             session.awaitInitialization()
@@ -120,7 +169,16 @@ class MainActivity : ComponentActivity() {
             requestNotifications()
             handleIncoming(intent)
         }
+        if (intent?.getBooleanExtra(kar.tortube.update.AppUpdateManager.OPEN_UPDATES, false) == true) {
+            showUpdateDialog = true
+        }
+        lifecycleScope.launch { updateManager.check(force = false) }
         setContent {
+            val updateState by updateManager.state.collectAsState()
+            val mesh = (application as WebtorApp).mesh
+            val relayNodeEnabled by mesh.relayNodeEnabled.collectAsState()
+            val meshSharingEnabled by mesh.sharingEnabled.collectAsState()
+            val needsMeshOptIn by mesh.needsOptInPrompt.collectAsState()
             // Follow the live state only while this screen is on show. Behind the player (or in
             // the background) it keeps the last picture instead of redrawing stats every second.
             val owner = androidx.compose.ui.platform.LocalLifecycleOwner.current
@@ -189,6 +247,15 @@ class MainActivity : ComponentActivity() {
                                 onDownloadRateKiB = session::setDownloadRateKiB,
                                 onPauseOnLowBattery = session::setPauseOnLowBattery,
                                 onHomeLayout = session::setHomeLayout,
+                                relayNodeEnabled = relayNodeEnabled,
+                                onRelayNodeEnabled = { mesh.setRelayNodeEnabled(it) },
+                                meshSharingEnabled = meshSharingEnabled,
+                                onMeshSharingEnabled = {
+                                    if (BuildConfig.PERSONAL) mesh.setSharingEnabled(it) else mesh.respondToMeshOptIn(it)
+                                },
+                                updateState = updateState,
+                                onCheckUpdates = { lifecycleScope.launch { updateManager.check(force = true) } },
+                                onOpenUpdate = { showUpdateDialog = true },
                             )
                             Screen.Files -> {
                                 val entry = state.library.find { it.key == state.openTorrentKey }
@@ -205,10 +272,44 @@ class MainActivity : ComponentActivity() {
                                     onDelete = { session.requestDelete(entry) },
                                 )
                             }
-                            Screen.Library -> LibraryLayer(state)
+                            Screen.Search, Screen.Library -> MainShell(state)
                         }
                         }
-                    if (state.addSheetOpen) {
+                        if (needsMeshOptIn && !BuildConfig.PERSONAL) {
+                            AlertDialog(
+                                onDismissRequest = { mesh.respondToMeshOptIn(false) },
+                                title = { Text("Turn on community search?") },
+                                text = {
+                                    Text(
+                                        "Search is shared by people using TorTube, with no central servers.\n\n" +
+                                            "Turn it on to find torrents from others and share yours. It runs in the background.\n\n" +
+                                            "You can turn this off anytime in Settings.",
+                                    )
+                                },
+                                confirmButton = {
+                                    androidx.compose.material3.Button(onClick = { mesh.respondToMeshOptIn(true) }) {
+                                        Text("Turn on")
+                                    }
+                                },
+                                dismissButton = {
+                                    androidx.compose.material3.TextButton(onClick = { mesh.respondToMeshOptIn(false) }) {
+                                        Text("Not now")
+                                    }
+                                },
+                            )
+                        }
+                        if (showUpdateDialog && updateState.release != null) {
+                            kar.tortube.update.AppUpdateDialog(
+                                state = updateState,
+                                onOpenRelease = {
+                                    val url = updateState.release?.pageUrl ?: return@AppUpdateDialog
+                                    showUpdateDialog = false
+                                    runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                                },
+                                onDismiss = { showUpdateDialog = false },
+                            )
+                        }
+                        if (state.addSheetOpen) {
                         val prefetch = state.prepare?.takeIf {
                             it.source == state.magnetDraft.trim() ||
                                 (state.magnetDraft.isBlank() && isTorrentFileSource(it.source))
@@ -261,23 +362,141 @@ class MainActivity : ComponentActivity() {
                             onDismiss = session::dismissClearAll,
                         )
                     }
-                    // First open: ask which player to use. Settings > Playback can change it later.
-                    var askPlayer by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(!BuiltInPlayer.chosen(this@MainActivity)) }
-                    if (askPlayer) {
-                        fun pick(builtIn: Boolean) {
-                            BuiltInPlayer.setEnabled(this@MainActivity, builtIn); askPlayer = false
-                        }
-                        AlertDialog(
-                            onDismissRequest = {},
-                            icon = { androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Filled.PlayArrow, null) },
-                            title = { androidx.compose.material3.Text("Choose a video player") },
-                            text = { androidx.compose.material3.Text("Built-in player: plays inside this app, shows download progress and fetches the spot you seek to first.\n\nExternal player: opens VLC, MX Player or another app you have installed.\n\nYou can change this any time in Settings > Playback.") },
-                            confirmButton = { androidx.compose.material3.Button(onClick = { pick(true) }) { androidx.compose.material3.Text("Built-in") } },
-                            dismissButton = { androidx.compose.material3.OutlinedButton(onClick = { pick(false) }) { androidx.compose.material3.Text("External app") } },
-                        )
-                    }
                     state.diagnosticsPreview?.let { report ->
                         AlertDialog(onDismissRequest = session::closeDiagnostics, title = { androidx.compose.material3.Text("Diagnostics preview") }, text = { androidx.compose.material3.Text(report) }, confirmButton = { androidx.compose.material3.TextButton(onClick = session::shareDiagnostics) { androidx.compose.material3.Text("Share") } }, dismissButton = { androidx.compose.material3.TextButton(onClick = session::closeDiagnostics) { androidx.compose.material3.Text("Close") } })
+                    }
+                    state.openingStream?.let { opening ->
+                        val mesh = (application as WebtorApp).mesh
+                        val hash = remember(opening.source) {
+                            kar.tortube.search.MediaMetadataParser.extractInfoHash(opening.source)
+                        }
+                        val thumb by androidx.compose.runtime.produceState<android.graphics.Bitmap?>(
+                            initialValue = if (BuildConfig.PERSONAL) {
+                                hash?.let { h ->
+                                    mesh.cachedHighResThumb(h)
+                                        ?: mesh.cachedProgressiveThumb(h)
+                                        ?: mesh.cachedPreviewThumb(h)
+                                }
+                            } else null,
+                            hash,
+                        ) {
+                            if (BuildConfig.PERSONAL && hash != null && value == null) {
+                                value = mesh.loadHighResThumb(hash)
+                                    ?: mesh.cachedProgressiveThumb(hash)
+                                    ?: mesh.cachedPreviewThumb(hash)
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.88f))
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = {},
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            thumb?.takeIf { !it.isRecycled }?.let { bgBmp ->
+                                androidx.compose.foundation.Image(
+                                    bitmap = bgBmp.asImageBitmap(),
+                                    contentDescription = null,
+                                    contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .alpha(0.22f),
+                                )
+                            }
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(16.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .widthIn(max = 380.dp)
+                                    .padding(horizontal = 24.dp),
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    tonalElevation = 4.dp,
+                                    shadowElevation = 8.dp,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(16f / 9f),
+                                ) {
+                                    Box(Modifier.fillMaxSize()) {
+                                        val bmp = thumb?.takeIf { !it.isRecycled }
+                                        if (bmp != null) {
+                                            androidx.compose.foundation.Image(
+                                                bitmap = bmp.asImageBitmap(),
+                                                contentDescription = opening.title,
+                                                contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize(),
+                                            )
+                                        } else {
+                                            Box(
+                                                Modifier
+                                                    .fillMaxSize()
+                                                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.Movie,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                                    modifier = Modifier.size(48.dp),
+                                                )
+                                            }
+                                        }
+                                        androidx.compose.material3.LinearProgressIndicator(
+                                            color = MaterialTheme.colorScheme.primary,
+                                            trackColor = Color.Black.copy(alpha = 0.35f),
+                                            modifier = Modifier
+                                                .align(Alignment.BottomCenter)
+                                                .fillMaxWidth()
+                                                .height(4.dp),
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = opening.title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                    maxLines = 2,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                    ) {
+                                        androidx.compose.material3.CircularProgressIndicator(
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Text(
+                                            text = state.sourceStatus ?: opening.status,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            maxLines = 1,
+                                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                androidx.compose.material3.FilledTonalButton(
+                                    onClick = session::cancelOpeningStream,
+                                ) {
+                                    Text("Cancel")
+                                }
+                            }
+                        }
                     }
                 }
                 }
@@ -291,10 +510,169 @@ class MainActivity : ComponentActivity() {
     }
 
     @androidx.compose.runtime.Composable
+    private fun MainShell(state: UiState) {
+        val app = application as WebtorApp
+        val safeMode by app.searchEngine.safeMode.collectAsState()
+        val isTv = LocalIsTv.current
+
+        val meshSharing by app.mesh.sharingEnabled.collectAsState()
+        LaunchedEffect(state.library, safeMode, meshSharing) {
+            if (BuildConfig.PERSONAL || meshSharing) {
+                app.mesh.syncFromLibrary(state.library, app.thumbnails, safeMode)
+            }
+            if (BuildConfig.PERSONAL) {
+                var retries = 0
+                while (app.mesh.hasMissingThumbnails(state.library) && retries < 10) {
+                    kotlinx.coroutines.delay(12_000)
+                    app.mesh.syncFromLibrary(state.library, app.thumbnails, safeMode)
+                    retries++
+                }
+            }
+        }
+
+        val streamWithMeshBoost: (String) -> Unit = { magnet ->
+            val boosted = app.mesh.prepareMagnetForInstantPlay(magnet)
+            session.streamFromSearch(boosted)
+        }
+
+        val effectiveTab = if (!BuildConfig.PERSONAL && (state.activeTab == MainTab.Home || state.activeTab == MainTab.Trending)) {
+            MainTab.Search
+        } else {
+            state.activeTab
+        }
+
+        val tabContent: @androidx.compose.runtime.Composable () -> Unit = {
+            when (effectiveTab) {
+                MainTab.Home -> HomeFeedScreen(
+                    state = state,
+                    engine = app.searchEngine,
+                    mesh = app.mesh,
+                    onStreamMagnet = streamWithMeshBoost,
+                    onAddMagnet = session::addFromSearch,
+                    onOpenAddSheet = session::openAddSheet,
+                    onGoToSearch = { session.selectTab(MainTab.Search) },
+                    onOpenSettings = session::openSettings,
+                )
+                MainTab.Trending -> TrendingFeedScreen(
+                    state = state,
+                    engine = app.searchEngine,
+                    mesh = app.mesh,
+                    onStreamMagnet = streamWithMeshBoost,
+                    onAddMagnet = session::addFromSearch,
+                    onGoToSearch = { session.selectTab(MainTab.Search) },
+                )
+                MainTab.Search -> kar.tortube.search.SearchScreen(
+                    engine = app.searchEngine,
+                    mesh = app.mesh,
+                    library = state.library,
+                    onBack = null,
+                    onStreamMagnet = streamWithMeshBoost,
+                    onAddMagnet = session::addFromSearch,
+                    onOpenSettings = session::openSettings,
+                    onOpenAddSheet = session::openAddSheet,
+                )
+                MainTab.Library -> LibraryLayer(state)
+            }
+        }
+
+        val tabs = if (BuildConfig.PERSONAL) {
+            listOf(
+                Triple(MainTab.Home, "Home", Icons.Filled.Home),
+                Triple(MainTab.Trending, "Trending", Icons.Filled.Whatshot),
+                Triple(MainTab.Search, "Search", Icons.Filled.Search),
+                Triple(MainTab.Library, "History", Icons.Filled.History),
+            )
+        } else {
+            listOf(
+                Triple(MainTab.Search, "Search", Icons.Filled.Search),
+                Triple(MainTab.Library, "History", Icons.Filled.History),
+            )
+        }
+
+        if (isTv) {
+            Row(Modifier.fillMaxSize()) {
+                NavigationRail {
+                    tabs.forEach { (tab, label, icon) ->
+                        NavigationRailItem(
+                            selected = state.activeTab == tab,
+                            onClick = { session.selectTab(tab) },
+                            icon = { Icon(icon, contentDescription = label) },
+                            label = { Text(label) },
+                        )
+                    }
+                }
+                Box(Modifier.weight(1f)) {
+                    tabContent()
+                }
+            }
+        } else {
+            val colors = MaterialTheme.colorScheme
+            var navPillVisible by remember { mutableStateOf(true) }
+            LaunchedEffect(state.activeTab) { navPillVisible = true }
+            val navHideScroll = remember {
+                object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {
+                    override fun onPostScroll(
+                        consumed: androidx.compose.ui.geometry.Offset,
+                        available: androidx.compose.ui.geometry.Offset,
+                        source: androidx.compose.ui.input.nestedscroll.NestedScrollSource,
+                    ): androidx.compose.ui.geometry.Offset {
+                        // Only hide when the list actually scrolled downward (consumed.y < 0);
+                        // never hide when there's nothing to scroll (e.g., empty History/Home).
+                        if (consumed.y < -10f && navPillVisible) {
+                            navPillVisible = false
+                        } else if ((consumed.y > 10f || available.y > 10f) && !navPillVisible) {
+                            navPillVisible = true
+                        }
+                        return androidx.compose.ui.geometry.Offset.Zero
+                    }
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(colors.background)
+                    .nestedScroll(navHideScroll),
+            ) {
+                val bannerUpdate by updateManager.state.collectAsState()
+                Column(Modifier.fillMaxSize()) {
+                    if (bannerUpdate.release != null) {
+                        Box(Modifier.statusBarsPadding()) {
+                            kar.tortube.update.AppUpdateBanner(
+                                state = bannerUpdate,
+                                onOpen = { showUpdateDialog = true },
+                            )
+                        }
+                    }
+                    Box(Modifier.weight(1f)) {
+                        tabContent()
+                    }
+                }
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = navPillVisible,
+                    enter = androidx.compose.animation.slideInVertically(initialOffsetY = { it }) +
+                        androidx.compose.animation.fadeIn(),
+                    exit = androidx.compose.animation.slideOutVertically(targetOffsetY = { it }) +
+                        androidx.compose.animation.fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                ) {
+                    TorTubeNavPill(
+                        current = state.activeTab,
+                        onSelect = session::selectTab,
+                    )
+                }
+            }
+        }
+    }
+
+    @androidx.compose.runtime.Composable
     private fun LibraryLayer(state: UiState) {
         LibraryScreen(
             state = state,
             onAdd = session::openAddSheet,
+            onSearch = session::openSearch,
             onOpenFile = ::pickTorrentFile,
             onSettings = session::openSettings,
             onPause = session::pause,
@@ -314,6 +692,9 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (intent.getBooleanExtra(kar.tortube.update.AppUpdateManager.OPEN_UPDATES, false)) {
+            showUpdateDialog = true
+        }
         handleIncoming(intent)
     }
 
@@ -377,7 +758,7 @@ class MainActivity : ComponentActivity() {
                 }
             } else {
                 session.showError(
-                    if (source?.scheme == "file") "TorTube cannot read files sent this way. Tap Add download, then Open torrent file."
+                    if (source?.scheme == "file") "TorTube cannot read files sent this way. Tap Add to network, then Open torrent file."
                     else "Open a magnet link, a link to a .torrent file, or share a .torrent file.",
                 )
             }
@@ -447,15 +828,12 @@ class MainActivity : ComponentActivity() {
             putExtra("subs.name", event.subtitles.map { it.name }.toTypedArray())
             putExtra("subs.enable", event.subtitles.take(1).map { Uri.parse(it.uri) }.toTypedArray())
             event.subtitles.firstOrNull()?.let { putExtra("subtitles_location", it.uri) }
-            if (event.mime.startsWith("video/") && BuiltInPlayer.enabled(this@MainActivity)) {
-                setClass(this@MainActivity, PlayerActivity::class.java)
-                // Every torrent video plays on its page (video on top, details below), also
-                // right after adding a torrent, never straight into landscape.
-                val ui = session.ui.value
-                (PlayerActivity.takeNextDetailKey() ?: event.entryKey
-                    ?: ui.openTorrentKey?.takeIf { ui.screen == Screen.Files })
-                    ?.let { putExtra("detail_key", it) }
-            }
+            // Always use TorTube's built-in mpv player — external players are disabled.
+            setClass(this@MainActivity, PlayerActivity::class.java)
+            val ui = session.ui.value
+            (PlayerActivity.takeNextDetailKey() ?: event.entryKey
+                ?: ui.openTorrentKey?.takeIf { ui.screen == Screen.Files })
+                ?.let { putExtra("detail_key", it) }
         }
         launchedPlaybackUri = event.uri
         launchedPlaybackItems = event.playlist.map { it.uri }.toSet()

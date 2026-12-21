@@ -23,6 +23,8 @@ val buildRustEngine by tasks.registering(Exec::class) {
 
 // -Pwebtor.emulator=true also packages an x86_64 engine for the emulator.
 val emulatorAbi = providers.gradleProperty("webtor.emulator").map { it.toBoolean() }.getOrElse(false)
+// -Ptortube.showPeerCount=true builds the personal variant with P2P mesh peer counts visible.
+val showPeerCount = providers.gradleProperty("tortube.showPeerCount").map { it.toBoolean() }.getOrElse(false)
 
 val buildRustEngineEmulator by tasks.registering(Exec::class) {
     group = "build"
@@ -145,16 +147,25 @@ android {
 
     defaultConfig {
         // TorTube: own app ID and Kotlin package kar.tortube; started from Torrent Player 2.8.1.
-        // scripts/play-bundle.sh may override it with -Pwebtor.applicationId.
-        applicationId = providers.gradleProperty("webtor.applicationId").getOrElse("com.karmugilen.tortube")
+        // Flavors below set applicationId (com.karmugilen.tortube vs com.karmugilen.tortube.personal).
         minSdk = 26
         targetSdk = 36
         versionCode = 1
         versionName = "1.0.0"
+        buildConfigField("boolean", "SHOW_PEER_COUNT", showPeerCount.toString())
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters.add("arm64-v8a")
             if (emulatorAbi) abiFilters.add("x86_64")
+        }
+    }
+
+    flavorDimensions += "distribution"
+    productFlavors {
+        create("public") {
+            dimension = "distribution"
+            applicationId = providers.gradleProperty("webtor.applicationId").getOrElse("com.karmugilen.tortube")
+            buildConfigField("boolean", "PERSONAL", "false")
         }
     }
 
@@ -251,6 +262,21 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.activity:activity-compose:1.9.3")
+
+    // Built-in torrent search engine (adapted from prajwalch/TorrentSearch, MIT)
+    implementation("io.ktor:ktor-client-core:3.0.3")
+    implementation("io.ktor:ktor-client-okhttp:3.0.3")
+    implementation("com.squareup.okhttp3:okhttp-dnsoverhttps:4.12.0")
+    implementation("org.jsoup:jsoup:1.24.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
+    implementation("org.jetbrains.kotlinx:kotlinx-collections-immutable:0.3.8")
+
+    // High-clarity progressive JPEG XL (JXL) thumbnails for P2P mesh
+    implementation("io.github.awxkee:jxl-coder:2.3.0")
+
+    // Direct encrypted P2P WebRTC DataChannels (DTLS/SCTP + STUN) for global scaling
+    implementation("io.github.webrtc-sdk:android:125.6422.07")
+
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

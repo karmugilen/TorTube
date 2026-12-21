@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -62,10 +63,14 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
@@ -147,16 +152,12 @@ enum class PlayerAspect(val label: String, val detail: String) {
     }
 }
 
-/** Settings flag for the built-in mpv player (experimental, on by default in this test build). */
+/** Built-in mpv player settings (TorTube always plays inside its built-in player; external players are disabled). */
 object BuiltInPlayer {
-    private const val KEY = "builtInPlayer"
-    fun enabled(context: Context): Boolean =
-        context.getSharedPreferences("settings", Context.MODE_PRIVATE).getBoolean(KEY, Policy.settings.builtInPlayer.default)
-    /** False until the user picked built-in or external once (asked on first open). */
-    fun chosen(context: Context): Boolean =
-        context.getSharedPreferences("settings", Context.MODE_PRIVATE).contains(KEY)
-    fun setEnabled(context: Context, value: Boolean) {
-        context.getSharedPreferences("settings", Context.MODE_PRIVATE).edit().putBoolean(KEY, value).apply()
+    fun enabled(@Suppress("UNUSED_PARAMETER") context: Context): Boolean = true
+    fun chosen(@Suppress("UNUSED_PARAMETER") context: Context): Boolean = true
+    fun setEnabled(@Suppress("UNUSED_PARAMETER") context: Context, @Suppress("UNUSED_PARAMETER") value: Boolean) {
+        // Built-in player only — external players are not allowed.
     }
     // Off by default, as in mpvEx.
     fun rememberBrightness(context: Context): Boolean =
@@ -477,18 +478,21 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                             Box(Modifier.clipToBounds()) {
                                 androidx.compose.material3.MaterialTheme(colorScheme = androidx.compose.material3.darkColorScheme(
                                     primary = Color.White, onPrimary = Color.Black,
-                                )) { PlayerScreen(
-                                    surface = { SurfaceView(it).apply {
-                                        holder.addCallback(surfaceCallback)
-                                        videoView = this
-                                        // Keep the PiP hint on the video's real place on screen.
-                                        addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
-                                            if (l != ol || t != ot || r != or || b != ob) updatePip()
-                                        }
-                                    } },
-                                    onBack = ::back,
-                                    compact = !full,
-                                ) }
+                                )) {
+                                    PlayerScreen(
+                                        surface = { SurfaceView(it).apply {
+                                            holder.addCallback(surfaceCallback)
+                                            videoView = this
+                                            // Keep the PiP hint on the video's real place on screen.
+                                            addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+                                                if (l != ol || t != ot || r != or || b != ob) updatePip()
+                                            }
+                                        } },
+                                        onBack = ::back,
+                                        compact = !full,
+                                        tabletSplit = tabletSplit && !full,
+                                    )
+                                }
                             }
                             if (!full) {
                                 // The detail page sits below the video on phones and to the right on landscape tablets.
@@ -507,6 +511,135 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                                         onDelete = { app.session.requestDelete(entry) },
                                         embedded = true,
                                         playingIndex = items.getOrNull(playlistPos.intValue)?.let { fileOf(it)?.second?.index },
+                                        upNextContent = if (!BuildConfig.PERSONAL) null else ({
+                                            val meshCards by app.mesh.cards.collectAsState()
+                                            val safeMode by app.searchEngine.safeMode.collectAsState()
+                                            val related = remember(meshCards, entry.key, entry.title, safeMode) {
+                                                val titleTokens = entry.title.lowercase()
+                                                    .split(Regex("""[^a-z0-9]+"""))
+                                                    .filter { it.length >= 3 }
+                                                    .toSet()
+                                                meshCards
+                                                    .filter { c ->
+                                                        !c.infoHash.equals(entry.key, ignoreCase = true) &&
+                                                            (!safeMode || !kar.tortube.search.MediaMetadataParser.isNsfw(c.title)) &&
+                                                            kar.tortube.search.MediaMetadataParser.isLikelyVideo(c.title)
+                                                    }
+                                                    .sortedByDescending { c ->
+                                                        val overlap = c.title.lowercase()
+                                                            .split(Regex("""[^a-z0-9]+"""))
+                                                            .count { it in titleTokens }
+                                                        overlap * 1_000 + c.watchersCount * 10 + c.seedersCount
+                                                    }
+                                                    .take(6)
+                                            }
+                                            if (related.isNotEmpty()) {
+                                                Column(
+                                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                                                ) {
+                                                    Text(
+                                                        text = "Up Next on TorTube P2P",
+                                                        style = MaterialTheme.typography.titleSmall,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = MaterialTheme.colorScheme.onBackground,
+                                                    )
+                                                    related.forEach { card ->
+                                                        val preview = remember(card.infoHash, card.thumbBase64) {
+                                                            card.decodePreviewThumbnail()
+                                                        }
+                                                        val hd by produceState(
+                                                            initialValue = app.mesh.cachedHighResThumb(card.infoHash),
+                                                            card.infoHash,
+                                                            card.hasHighResThumb,
+                                                        ) {
+                                                            if (card.hasHighResThumb) {
+                                                                value = app.mesh.loadHighResThumb(card.infoHash)
+                                                            }
+                                                        }
+                                                        val bmp = hd ?: preview
+                                                        val seeds = card.seedersCount.coerceAtLeast(card.holdersCount)
+                                                        Row(
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .clip(RoundedCornerShape(10.dp))
+                                                                .clickable {
+                                                                    app.mesh.pulseWatching(card.magnet, card.title, safeMode, card.seedersCount)
+                                                                    val boosted = app.mesh.prepareMagnetForInstantPlay(card.magnet)
+                                                                    app.session.streamFromSearch(boosted)
+                                                                    close()
+                                                                }
+                                                                .padding(vertical = 4.dp),
+                                                        ) {
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .size(width = 128.dp, height = 72.dp)
+                                                                    .clip(RoundedCornerShape(8.dp))
+                                                                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                                                                contentAlignment = Alignment.Center,
+                                                            ) {
+                                                                if (bmp != null) {
+                                                                    Image(
+                                                                        bitmap = bmp.asImageBitmap(),
+                                                                        contentDescription = null,
+                                                                        contentScale = ContentScale.Crop,
+                                                                        modifier = Modifier.fillMaxSize(),
+                                                                    )
+                                                                } else {
+                                                                    Icon(
+                                                                        Icons.Filled.PlayArrow,
+                                                                        contentDescription = null,
+                                                                        tint = MaterialTheme.colorScheme.primary,
+                                                                        modifier = Modifier.size(28.dp),
+                                                                    )
+                                                                }
+                                                                Box(
+                                                                    modifier = Modifier
+                                                                        .align(Alignment.BottomEnd)
+                                                                        .padding(4.dp)
+                                                                        .clip(RoundedCornerShape(4.dp))
+                                                                        .background(Color.Black.copy(alpha = 0.8f))
+                                                                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                                                                ) {
+                                                                    Text(
+                                                                        text = "▲ $seeds",
+                                                                        fontSize = 10.sp,
+                                                                        fontWeight = FontWeight.Bold,
+                                                                        color = seedHealthColor(seeds),
+                                                                    )
+                                                                }
+                                                            }
+                                                            Spacer(Modifier.width(10.dp))
+                                                            Column(modifier = Modifier.weight(1f)) {
+                                                                Text(
+                                                                    text = card.title,
+                                                                    fontSize = 14.sp,
+                                                                    lineHeight = 18.sp,
+                                                                    fontWeight = FontWeight.Medium,
+                                                                    color = MaterialTheme.colorScheme.onBackground,
+                                                                    maxLines = 2,
+                                                                    overflow = TextOverflow.Ellipsis,
+                                                                )
+                                                                Spacer(Modifier.height(3.dp))
+                                                                Text(
+                                                                    text = listOfNotNull(
+                                                                        card.resolution,
+                                                                        card.codec,
+                                                                        card.sizeLabel.takeIf { it.isNotBlank() && it != "Unknown" },
+                                                                        "● ${card.watchersCount} playing",
+                                                                    ).joinToString(" · "),
+                                                                    fontSize = 12.sp,
+                                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                                    maxLines = 1,
+                                                                    overflow = TextOverflow.Ellipsis,
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }),
                                     )
                                 }
                                 ui.deleteRequest?.takeIf { it.key == detailKey }?.let { req ->
@@ -810,7 +943,51 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                 }
                 firstFileLoaded = true
                 // Each episode sets its own start (switchTo); none carries over.
-                mpvSend { MPVLib.setPropertyString("start", "none") }
+                mpvSend {
+                    MPVLib.setPropertyString("start", "none")
+                    // Probe real video codec, resolution, HDR, audio languages, subtitles, and live seed count
+                    val audioTracks = trackInfos("audio").map { it.lang to it.title }
+                    val hasSub = trackInfos("sub").isNotEmpty()
+                    val langs = kar.tortube.search.MediaMetadataParser.normalizeAudioTrackLanguages(audioTracks)
+                    val rawCodec = (MPVLib.getPropertyString("video-format")
+                        ?: MPVLib.getPropertyString("video-codec")
+                        ?: "").lowercase()
+                    val probedCodec = when {
+                        "hevc" in rawCodec || "h265" in rawCodec || "x265" in rawCodec -> "H.265"
+                        "av1" in rawCodec || "av01" in rawCodec -> "AV1"
+                        "h264" in rawCodec || "avc" in rawCodec || "x264" in rawCodec -> "H.264"
+                        "vp9" in rawCodec -> "VP9"
+                        else -> null
+                    }
+                    val vh = (MPVLib.getPropertyInt("video-params/h") ?: MPVLib.getPropertyInt("height") ?: 0)
+                    val probedRes = when {
+                        vh >= 2000 -> "4K"
+                        vh >= 1000 -> "1080p"
+                        vh >= 680 -> "720p"
+                        vh >= 440 -> "480p"
+                        else -> null
+                    }
+                    val sigPeak = MPVLib.getPropertyDouble("video-params/sig-peak") ?: 0.0
+                    val primaries = (MPVLib.getPropertyString("video-params/primaries") ?: "").lowercase()
+                    val probedHdr = sigPeak > 1.05 || "bt.2020" in primaries
+                    val entryPair = items.getOrNull(playlistPos.intValue)?.let { fileOf(it) }
+                    val entry = entryPair?.first
+                    val hashOrSource = entry?.source ?: torrentKey
+                    val liveSeeds = entry?.status?.numPeers ?: 0
+                    val app = application as WebtorApp
+                    app.mesh.updatePlaybackMetadata(
+                        infoHashOrMagnet = hashOrSource,
+                        title = entry?.title ?: title.value,
+                        sizeBytes = entry?.total ?: 0L,
+                        seedersCount = liveSeeds,
+                        codec = probedCodec,
+                        resolution = probedRes,
+                        isHdr = probedHdr,
+                        audioLanguages = langs,
+                        hasSubtitles = hasSub,
+                        safeMode = app.searchEngine.safeMode.value,
+                    )
+                }
                 applyTrackPrefs(listOf("audio", "sub"))
                 addSubtitles(subtitlesFor(playlistPos.intValue))
             }
@@ -1130,7 +1307,10 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
             val app = application as WebtorApp
             android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                 val next = owner
-                if (next == null || !next.alive || next.finishing || next.torrentKey != key) app.session.pauseDirectPlayAfterPlayer(key)
+                if (next == null || !next.alive || next.finishing || next.torrentKey != key) {
+                    app.session.pauseDirectPlayAfterPlayer(key)
+                    app.mesh.stopWatching(key)
+                }
             }, 800)
         }
         if (pageMode) {
@@ -1296,7 +1476,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 
     @OptIn(ExperimentalFoundationApi::class)
     @Composable
-    private fun PlayerScreen(surface: (Context) -> SurfaceView, onBack: () -> Unit, compact: Boolean = false) {
+    private fun PlayerScreen(surface: (Context) -> SurfaceView, onBack: () -> Unit, compact: Boolean = false, tabletSplit: Boolean = false) {
         val tv = LocalIsTv.current
         var controls by remember { mutableStateOf(true) }
         var touchTick by remember { mutableIntStateOf(0) }
@@ -1444,6 +1624,34 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                 },
         ) {
             AndroidView(factory = surface, modifier = Modifier.fillMaxSize())
+
+            // Instant HD JPEG XL thumbnail backdrop while the first frames buffer (personal build only)
+            val backdropHash = if (BuildConfig.PERSONAL) torrentKey?.lowercase() else null
+            val backdropThumb by produceState<android.graphics.Bitmap?>(
+                initialValue = backdropHash?.let { (application as WebtorApp).mesh.cachedHighResThumb(it) },
+                backdropHash,
+            ) {
+                if (BuildConfig.PERSONAL && value == null && backdropHash != null) {
+                    val mesh = (application as WebtorApp).mesh
+                    value = mesh.loadHighResThumb(backdropHash)
+                        ?: mesh.cards.value.firstOrNull { it.infoHash.equals(backdropHash, ignoreCase = true) }
+                            ?.decodePreviewThumbnail()
+                }
+            }
+            AnimatedVisibility(
+                visible = backdropThumb != null && duration.doubleValue <= 0.0 && position.doubleValue <= 0.25,
+                enter = fadeIn(),
+                exit = fadeOut(),
+            ) {
+                backdropThumb?.let { bmp ->
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
 
             if (inPip.value) return@Box
             // Gesture layer: tap, double tap, hold for 2x, swipes.
@@ -1604,7 +1812,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                     // Shade only top and bottom so the picture stays clear.
                     Box(Modifier.fillMaxWidth().height(if (compact) 64.dp else 110.dp).align(Alignment.TopCenter)
                         .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.7f), Color.Transparent))))
-                    Box(Modifier.fillMaxWidth().height(if (compact) 80.dp else 170.dp).align(Alignment.BottomCenter)
+                    Box(Modifier.fillMaxWidth().height(if (compact && !tabletSplit) 80.dp else if (tabletSplit) 132.dp else 170.dp).align(Alignment.BottomCenter)
                         .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.8f)))))
 
                     // Top: back and title only.
@@ -1696,7 +1904,12 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 
                     // Bottom: time, seek bar, then actions.
                     Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().then(
-                        if (compact) Modifier.padding(horizontal = 8.dp) else Modifier.padding(start = if (tv) 48.dp else 32.dp, end = if (tv) 48.dp else 32.dp, top = 14.dp, bottom = if (tv) 32.dp else 28.dp))) {
+                        when {
+                            tabletSplit -> Modifier.navigationBarsPadding().padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp)
+                            compact -> Modifier.padding(start = 8.dp, end = 8.dp, bottom = 4.dp)
+                            else -> Modifier.navigationBarsPadding().padding(start = if (tv) 48.dp else 32.dp, end = if (tv) 48.dp else 32.dp, top = 14.dp, bottom = if (tv) 32.dp else 28.dp)
+                        }
+                    )) {
                         val shown = when {
                             sliderDragging -> sliderValue.toDouble()
                             else -> pendingSeek ?: pos

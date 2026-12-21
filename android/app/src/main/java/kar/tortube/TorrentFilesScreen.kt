@@ -25,9 +25,16 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -64,6 +71,8 @@ fun TorrentFilesScreen(
     embedded: Boolean = false,
     /** File index the player above is showing now, marked in the list. */
     playingIndex: Int? = null,
+    /** Optional YouTube-style Up Next P2P videos section rendered right below the file list. */
+    upNextContent: (@Composable () -> Unit)? = null,
 ) {
     if (!embedded) BackHandler(onBack = onBack)
     val colors = MaterialTheme.colorScheme
@@ -167,6 +176,17 @@ fun TorrentFilesScreen(
             runCatching { playFocus.requestFocus() }
         }
     }
+    val ambientGlow by produceState(initialValue = colors.primaryContainer.copy(alpha = 0.28f), entry.key, embedded) {
+        if (!embedded) return@produceState
+        val extracted = withContext(Dispatchers.Default) {
+            val bmp = app.mesh.cachedHighResThumb(entry.key)
+                ?: app.mesh.cachedProgressiveThumb(entry.key)
+                ?: app.mesh.cachedPreviewThumb(entry.key)
+                ?: app.mesh.loadHighResThumb(entry.key)
+            extractAmbientColor(bmp)
+        }
+        if (extracted != null) value = extracted
+    }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -214,9 +234,26 @@ fun TorrentFilesScreen(
             )
         },
     ) { padding ->
+        Box(modifier = Modifier.fillMaxSize().padding(padding)) {
+            if (embedded) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(190.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                colorStops = arrayOf(
+                                    0.0f to ambientGlow,
+                                    0.55f to ambientGlow.copy(alpha = ambientGlow.alpha * 0.42f),
+                                    1.0f to Color.Transparent,
+                                ),
+                            ),
+                        ),
+                )
+            }
         LazyColumn(
             state = rememberLazyListState(),
-            modifier = Modifier.fillMaxSize().padding(padding),
+            modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(horizontal = if (isTv && !embedded) 44.dp else 16.dp, vertical = if (isTv && !embedded) 12.dp else 6.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -322,6 +359,9 @@ fun TorrentFilesScreen(
                     playing = file.index == playingIndex,
                 )
             }
+            if (upNextContent != null) {
+                item(key = "up_next_p2p") { upNextContent() }
+            }
             // Diagnostics follow files
             item { TransferSection(entry) }
             item { ConnectionMapSection(entry, client) }
@@ -336,7 +376,86 @@ fun TorrentFilesScreen(
             }
             item { TechnicalSection(entry, status, telemetry, entry.selected.size) }
         }
+        }
     }
+}
+
+private fun extractAmbientColor(bitmap: android.graphics.Bitmap?): Color? {
+    if (bitmap == null || bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return null
+    val w = bitmap.width
+    val h = bitmap.height
+    var rSum = 0L
+    var gSum = 0L
+    var bSum = 0L
+    var count = 0
+    val stepX = (w / 10).coerceAtLeast(1)
+    val stepY = (h / 6).coerceAtLeast(1)
+    // Sample lower half of the frame (just like YouTube Ambient Mode bleeding under the video)
+    var y = h / 2
+    while (y < h) {
+        var x = 0
+        while (x < w) {
+            val px = bitmap.getPixel(x, y)
+            rSum += android.graphics.Color.red(px)
+            gSum += android.graphics.Color.green(px)
+            bSum += android.graphics.Color.blue(px)
+            count++
+            x += stepX
+        }
+        y += stepY
+    }
+    if (count == 0) return null
+    val r = (rSum / count).toInt().coerceIn(0, 255)
+    val g = (gSum / count).toInt().coerceIn(0, 255)
+    val b = (bSum / count).toInt().coerceIn(0, 255)
+    // Subtle rich tint so white text remains crisp
+    return Color(red = r / 255f, green = g / 255f, blue = b / 255f, alpha = 0.42f)
+}
+
+@Composable
+private fun FadingGradientTitle(
+    text: String,
+    style: androidx.compose.ui.text.TextStyle,
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    var expanded by remember(text) { mutableStateOf(false) }
+    var overflows by remember(text) { mutableStateOf(false) }
+    Text(
+        text = text,
+        style = style,
+        color = color,
+        maxLines = if (expanded) 6 else 1,
+        softWrap = expanded,
+        overflow = TextOverflow.Clip,
+        onTextLayout = { layout ->
+            if (!expanded) {
+                overflows = layout.hasVisualOverflow || layout.didOverflowWidth
+            }
+        },
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable { expanded = !expanded }
+            .then(
+                if (!expanded && overflows) {
+                    Modifier
+                        .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                        .drawWithContent {
+                            drawContent()
+                            drawRect(
+                                brush = Brush.horizontalGradient(
+                                    0.0f to Color.Black,
+                                    0.78f to Color.Black,
+                                    1.0f to Color.Transparent,
+                                ),
+                                topLeft = Offset.Zero,
+                                size = Size(size.width, size.height),
+                                blendMode = BlendMode.DstIn,
+                            )
+                        }
+                } else Modifier
+            ),
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -367,7 +486,7 @@ private fun DownloadSummary(
     val percent = (entry.progress.coerceIn(0f, 1f) * 100).toInt()
     val isTv = LocalIsTv.current
     val showTvPreview = isTv && !embedded && firstPreviewVideo(entry) != null
-    ThemedCard(modifier = Modifier.fillMaxWidth()) {
+    val summaryContent: @Composable () -> Unit = {
         val summaryColumn: @Composable (Modifier) -> Unit = { colMod ->
         Column(colMod, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             // The video most people came here for: where they left off, else the main file.
@@ -378,7 +497,22 @@ private fun DownloadSummary(
             // A series shows the episode playing now, large, with the torrent's name under it.
             val episode = playingIndex?.takeIf { entry.hasMultipleVideos() }
                 ?.let { i -> entry.files.find { it.index == i } }?.let { episodeTitle(it.name) }
-            if (episode != null) {
+            if (embedded) {
+                FadingGradientTitle(
+                    text = episode ?: entry.title,
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = colors.onSurface,
+                )
+                if (episode != null) {
+                    Text(
+                        entry.title,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            } else if (episode != null) {
                 Text(
                     episode,
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
@@ -497,8 +631,17 @@ private fun DownloadSummary(
                 )
                 summaryColumn(Modifier.weight(0.55f))
             }
+        } else if (embedded) {
+            summaryColumn(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 4.dp))
         } else {
             summaryColumn(Modifier.padding(12.dp))
+        }
+    }
+    if (embedded) {
+        summaryContent()
+    } else {
+        ThemedCard(modifier = Modifier.fillMaxWidth()) {
+            summaryContent()
         }
     }
 }

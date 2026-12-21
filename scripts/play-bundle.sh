@@ -14,8 +14,8 @@ set -a
 set +a
 NAME="$(sed -n 's/^ *versionName = "\(.*\)"$/\1/p' "$ROOT/android/app/build.gradle.kts")"
 cd "$ROOT/android"
-./gradlew -q clean :app:bundleRelease -Pwebtor.applicationId=com.karmugilen.tortube
+./gradlew -q clean :app:bundlePublicRelease -Pwebtor.applicationId=com.karmugilen.tortube
 OUT="$ROOT/artifacts/torrent-player-$NAME.aab"
-cp app/build/outputs/bundle/release/app-release.aab "$OUT"
+cp app/build/outputs/bundle/publicRelease/app-public-release.aab "$OUT"
 keytool -printcert -jarfile "$OUT" | grep -m1 'SHA256:'
 echo "Built $OUT"

@@ -41,7 +41,7 @@ fun AddSheet(
     onSelectAll: (() -> Unit)? = null, onSelectNone: (() -> Unit)? = null,
     onSelectVideos: (() -> Unit)? = null,
     onDownload: (() -> Unit)? = null,
-    onDirectPlay: (() -> Unit)? = null, directPlayDefault: Boolean = false,
+    onDirectPlay: (() -> Unit)? = null, directPlayDefault: Boolean = true,
     destination: String = "Downloads/TorTube",
     existingEntry: DownloadEntry? = null, onOpenExisting: (() -> Unit)? = null,
     sourceFileName: String? = null,
@@ -60,11 +60,8 @@ fun AddSheet(
     }
     val hasVideo = files.any { it.name.isVideoName() }
     val hiddenByVideosOnly = if (videosOnly) files.count { !it.name.isVideoName() } else 0
-    val storageKnown = freeBytes >= 0
-    val insufficientSpace = storageKnown && freeBytes < selectedBytes
     // Only a magnet can be saved before its file list arrives.
     val canAddPending = !ready && draft != null && isMagnetLink(draft.source.trim()) && !busy && existingEntry == null && onDownload != null && engineReady
-    val canDownload = !busy && (ready && selection.isNotEmpty() && !insufficientSpace || canAddPending) && existingEntry == null && onDownload != null
     val isTv = LocalIsTv.current
     val horizontalPad = if (isTv) 48.dp else 20.dp
     val focusManager = LocalFocusManager.current
@@ -84,7 +81,7 @@ fun AddSheet(
         topBar = {
             TopAppBar(
                 modifier = if (isTv) Modifier.padding(horizontal = 28.dp, vertical = 8.dp) else Modifier,
-                title = { Text("Add download", style = MaterialTheme.typography.titleLarge) },
+                title = { Text("Add to network", style = MaterialTheme.typography.titleLarge) },
                 actions = {
                     IconButton(
                         onClick = onDismiss,
@@ -110,12 +107,10 @@ fun AddSheet(
                     Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = horizontalPad, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text("$destination · ${if (storageKnown) "${formatBytes(freeBytes)} free" else "Free space unavailable"}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     when {
-                        existingEntry != null -> Text("This torrent is already in your library.", style = MaterialTheme.typography.bodyMedium)
-                        insufficientSpace -> Text("Not enough storage to download ${formatBytes(selectedBytes)}.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                        existingEntry != null -> Text("This video is already in your history.", style = MaterialTheme.typography.bodyMedium)
                         selection.isEmpty() && ready -> Text("Select at least one file to continue.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        canAddPending -> Text("No peers yet. Save this magnet and keep trying in the background.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        canAddPending -> Text("No peers yet. Wait for peers to load files.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     if (existingEntry != null) {
                         Button(
@@ -128,44 +123,18 @@ fun AddSheet(
                             Text("Open existing torrent")
                         }
                     } else {
-                        if (ready) Text(
-                            "Download writes the selected files into the destination folder. Direct Play keeps the video in RAM and does not save the movie.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        val primaryButton: @Composable (Modifier) -> Unit = { mod ->
-                            Button(
-                                onClick = { if (directPlayDefault && ready) onDirectPlay?.invoke() else onDownload?.invoke() },
-                                enabled = if (directPlayDefault && ready) selection.isNotEmpty() && !busy else canDownload,
-                                modifier = mod.heightIn(min = 48.dp)
-                                    .focusRequester(primaryActionFocus)
-                                    .tvFocusRing(shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp)),
-                            ) {
-                                Text(if (canAddPending) "Save and wait for peers" else if (directPlayDefault) "Watch now (Direct Play)" else "Save for offline (Download)", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                        val secondaryButton: @Composable (Modifier) -> Unit = { mod ->
-                            OutlinedButton(
-                                onClick = { if (directPlayDefault) onDownload?.invoke() else onDirectPlay?.invoke() },
-                                enabled = !busy && selection.isNotEmpty() && (!directPlayDefault || !insufficientSpace),
-                                modifier = mod.heightIn(min = 48.dp)
-                                    .tvFocusRing(shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp)),
-                            ) {
-                                Text(
-                                    if (directPlayDefault) "Save for offline (Download)" else "Watch now (Direct Play)",
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                        if ((isTv || isTabletScreen()) && ready) {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                primaryButton(Modifier.weight(1f))
-                                secondaryButton(Modifier.weight(1f))
-                            }
-                        } else {
-                            primaryButton(Modifier.fillMaxWidth())
-                            if (ready) secondaryButton(Modifier.fillMaxWidth())
+                        Button(
+                            onClick = { if (ready) onDirectPlay?.invoke() else onDownload?.invoke() },
+                            enabled = if (ready) selection.isNotEmpty() && !busy else canAddPending,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                .focusRequester(primaryActionFocus)
+                                .tvFocusRing(shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp)),
+                        ) {
+                            Text(
+                                if (canAddPending) "Wait for peers" else "Watch now",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }

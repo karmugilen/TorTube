@@ -2,6 +2,7 @@
 # Build a release-key APK, save it in artifacts/, install it on the phone (data kept).
 #   scripts/phone-build.sh <name>            engine + app, then install
 #   scripts/phone-build.sh <name> --app      app only (Kotlin change; reuse the built engine)
+#   scripts/phone-build.sh <name> --peer-count  enable BuildConfig.SHOW_PEER_COUNT (personal build)
 #   scripts/phone-build.sh <name> --no-install
 # The phone holds the release-key build, so local-key APKs (fast-build.sh) are refused there.
 # Refuses to install while the player is open on the phone; set FORCE=1 to install anyway.
@@ -9,10 +10,11 @@ set -euo pipefail
 
 name="${1:?usage: scripts/phone-build.sh <name> [--app] [--no-install]}"
 shift
-engine=1 install=1
+engine=1 install=1 peer_count=0
 for arg in "$@"; do
     case "$arg" in
         --app) engine=0 ;;
+        --peer-count) peer_count=1 ;;
         --no-install) install=0 ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
@@ -34,7 +36,11 @@ set +a
 if [ "$engine" -eq 1 ]; then
     "$ROOT/engine-rs/build-android.sh"
 fi
-(cd "$ROOT/android" && ./gradlew :app:assembleRelease -x :app:buildRustEngine --no-configuration-cache -q)
+gradle_args=(:app:assembleRelease -x :app:buildRustEngine --no-configuration-cache -q)
+if [ "$peer_count" -eq 1 ]; then
+    gradle_args+=(-Ptortube.showPeerCount=true)
+fi
+(cd "$ROOT/android" && ./gradlew "${gradle_args[@]}")
 
 version="$(grep -m1 -oP 'versionName = "\K[^"]+' "$ROOT/android/app/build.gradle.kts")"
 apk="$ROOT/artifacts/torrent-player-$version-$name-releasekey.apk"

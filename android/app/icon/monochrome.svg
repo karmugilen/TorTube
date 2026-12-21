@@ -1,2 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108"><defs></defs><path d="M47.5,43 L47.5,65 L66.5,54 Z" fill="#fff" stroke="#fff" stroke-width="7" stroke-linejoin="round"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <g transform="translate(256 256) scale(0.66) translate(-256 -256)">
+    <path d="M182 127 L405 256 L182 385 Z" fill="none" stroke="#FFFFFF" stroke-width="28" stroke-linejoin="round"/>
+    <circle cx="182" cy="127" r="34" fill="#FFFFFF"/>
+    <circle cx="182" cy="385" r="34" fill="#FFFFFF"/>
+    <circle cx="405" cy="256" r="34" fill="#FFFFFF"/>
+  </g>
+</svg>

@@ -37,3 +37,10 @@ License texts: [LGPL-2.1](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt
 ## Subtitle fallback font
 
 `android/app/src/main/assets/subfont.ttf` merges Roboto Regular ([Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0.txt)) and Noto Sans Thai Regular ([SIL OFL-1.1](https://openfontlicense.org/)) so libass renders Latin, Greek, Cyrillic, and Thai subtitles without a system font provider.
+
+## Torrent search engine & providers
+
+The built-in torrent search engine, DNS-over-HTTPS networking, Torznab support, and search providers under
+`android/app/src/main/java/kar/tortube/search/` are adapted from
+[prajwalch/TorrentSearch](https://github.com/prajwalch/TorrentSearch), licensed under the MIT License
+(Copyright (c) 2025 Prajwal Chhetri).

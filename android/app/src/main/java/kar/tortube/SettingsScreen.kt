@@ -23,14 +23,12 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.Public
-import androidx.compose.material.icons.outlined.Science
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -78,14 +76,12 @@ private enum class SettingsCategory(
     val subtitle: String,
     val icon: ImageVector,
 ) {
-    Playback("Playback", "Video player, Direct Play, and streaming", Icons.Outlined.PlayCircle),
-    Appearance("Appearance", "Home layout, dark mode, and palette", Icons.Outlined.Palette),
-    Storage("Storage", "Save folder and memory per torrent", Icons.Outlined.Folder),
-    Connections("Connections", "Network rules, speed limit, and peers", Icons.Outlined.Public),
+    Playback("Playback", "Brightness, idle timeout, and battery", Icons.Outlined.PlayCircle),
+    Appearance("Appearance", "Dark mode, colors, and motion", Icons.Outlined.Palette),
+    Storage("Storage", "Save folder, memory, and cache", Icons.Outlined.Folder),
+    Network("Network", "Wi-Fi rules, speed limit, and peers", Icons.Outlined.Public),
     Seeding("Seeding", "Share limits, Wi-Fi, and charging", Icons.Outlined.CloudUpload),
-    Maintenance("Maintenance", "Cache, active transfers, and saved files", Icons.Outlined.Build),
-    Experimental("Experimental", "Anti-DPI and early network features", Icons.Outlined.Science),
-    About("About", "Privacy policy, source code, and version", Icons.Outlined.Info),
+    About("About", "App updates, privacy, and version", Icons.Outlined.Info),
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -122,7 +118,14 @@ fun SettingsScreen(
     onDownloadRateKiB: (Int) -> Unit = {},
     onPauseOnLowBattery: (Boolean) -> Unit = {},
     onHomeLayout: (HomeLayout) -> Unit = {},
+    relayNodeEnabled: Boolean = true,
+    onRelayNodeEnabled: (Boolean) -> Unit = {},
+    meshSharingEnabled: Boolean = true,
+    onMeshSharingEnabled: (Boolean) -> Unit = {},
     onTrackerDns: (TrackerDnsMode, String) -> Unit = { _, _ -> },
+    updateState: kar.tortube.update.AppUpdateState = kar.tortube.update.AppUpdateState(),
+    onCheckUpdates: () -> Unit = {},
+    onOpenUpdate: () -> Unit = {},
 ) {
     var openCategory by remember { mutableStateOf<SettingsCategory?>(null) }
     val handleBack: () -> Unit = {
@@ -176,12 +179,10 @@ fun SettingsScreen(
                         item(key = "playback_player") {
                             PlaybackPlayerSection()
                         }
-                        item(key = "playback_adding") {
-                            PlaybackAddingSection(
+                        item(key = "playback_streaming") {
+                            PlaybackStreamingSection(
                                 state = state,
-                                onDirectPlayDefault = onDirectPlayDefault,
                                 onIdleDropMinutes = onIdleDropMinutes,
-                                onPlaybackMethod = onPlaybackMethod,
                             )
                         }
                         if (!isTv) item(key = "playback_power") {
@@ -192,12 +193,6 @@ fun SettingsScreen(
                         }
                     }
                     SettingsCategory.Appearance -> {
-                        if (!isTv) item(key = "appearance_library") {
-                            AppearanceLibrarySection(
-                                state = state,
-                                onHomeLayout = onHomeLayout,
-                            )
-                        }
                         item(key = "appearance_theme") {
                             AppearanceThemeSection(
                                 state = state,
@@ -228,8 +223,37 @@ fun SettingsScreen(
                                 onAutoRamCache = onAutoRamCache,
                             )
                         }
+                        item(key = "storage_cleanup") {
+                            StorageCleanupSection(
+                                state = state,
+                                onCleanup = onCleanup,
+                                onClearAll = onClearAll,
+                            )
+                        }
                     }
-                    SettingsCategory.Connections -> {
+                    SettingsCategory.Network -> {
+                        item(key = "mesh_relay") {
+                            SettingsGroup(if (BuildConfig.PERSONAL) "P2P Mesh & Background" else "Community Search") {
+                                SwitchSetting(
+                                    title = if (BuildConfig.PERSONAL) "Community P2P mesh (Share & Get)" else "Community search",
+                                    supporting = if (BuildConfig.PERSONAL) {
+                                        "Share and discover titles across the TorTube P2P mesh."
+                                    } else {
+                                        "Find torrents shared by other users and share back what you play."
+                                    },
+                                    checked = meshSharingEnabled,
+                                    onCheckedChange = onMeshSharingEnabled,
+                                )
+                                if (BuildConfig.PERSONAL) {
+                                    SwitchSetting(
+                                        title = "Run in background",
+                                        supporting = "Keep TorTube active in the background for faster loading and P2P search relay.",
+                                        checked = relayNodeEnabled,
+                                        onCheckedChange = onRelayNodeEnabled,
+                                    )
+                                }
+                            }
+                        }
                         item(key = "connections") {
                             ConnectionsSection(
                                 state = state,
@@ -238,14 +262,6 @@ fun SettingsScreen(
                                 onMaxPeers = onMaxPeers,
                                 onMaxPeersCommit = onMaxPeersCommit,
                             )
-                        }
-                        item(key = "tracker_dns") {
-                            SettingsGroup("Tracker DNS") {
-                                TrackerDnsSettingsContent(
-                                    state = state,
-                                    onApply = onTrackerDns,
-                                )
-                            }
                         }
                     }
                     SettingsCategory.Seeding -> {
@@ -272,24 +288,17 @@ fun SettingsScreen(
                             }
                         }
                     }
-                    SettingsCategory.Maintenance -> {
-                        item(key = "maintenance_routine") {
-                            MaintenanceRoutineSection(
-                                state = state,
-                                onCleanup = onCleanup,
-                                onStopAll = onStopAll,
-                                onStopAllAndExit = onStopAllAndExit,
+                    SettingsCategory.About -> {
+                        item(key = "app_updates") {
+                            kar.tortube.update.AppUpdateCard(
+                                state = updateState,
+                                onCheck = onCheckUpdates,
+                                onOpen = onOpenUpdate,
                             )
                         }
-                        item(key = "maintenance_danger") {
-                            MaintenanceDangerSection(onClearAll = onClearAll)
+                        item(key = "about") {
+                            AboutSection()
                         }
-                    }
-                    SettingsCategory.Experimental -> item(key = "experimental") {
-                        ExperimentalSection(state = state, onAntiDpi = onAntiDpi)
-                    }
-                    SettingsCategory.About -> item(key = "about") {
-                        AboutSection()
                     }
                 }
             }
@@ -333,18 +342,14 @@ fun SettingsScreen(
 }
 
 private val HubGroups = listOf(
-    "Library & playback" to listOf(
+    "General" to listOf(
         SettingsCategory.Playback,
         SettingsCategory.Appearance,
         SettingsCategory.Storage,
-    ),
-    "Network & seeding" to listOf(
-        SettingsCategory.Connections,
+        SettingsCategory.Network,
         SettingsCategory.Seeding,
     ),
-    "System" to listOf(
-        SettingsCategory.Maintenance,
-        SettingsCategory.Experimental,
+    "App" to listOf(
         SettingsCategory.About,
     ),
 )
@@ -426,76 +431,34 @@ private fun HubCategoryRow(category: SettingsCategory, selected: Boolean = false
 @Composable
 private fun PlaybackPlayerSection() {
     val ctx = LocalContext.current
-    var builtIn by remember { mutableStateOf(BuiltInPlayer.enabled(ctx)) }
-    SettingsGroup("Player") {
+    SettingsGroup("Built-in Player") {
+        var remember by remember { mutableStateOf(BuiltInPlayer.rememberBrightness(ctx)) }
         ChoiceSetting(
-            title = "Video player",
-            supporting = if (builtIn) {
-                "Built-in: plays inside this app and fetches the spot you seek to first."
+            title = "Remember brightness",
+            supporting = if (remember) {
+                "Every video opens at the brightness you last set in the player."
             } else {
-                "External: opens VLC, MX Player or another installed app."
+                "The player starts at your phone's brightness."
             },
-            options = Policy.settings.builtInPlayer.options.zip(Policy.settings.builtInPlayer.optionLabels),
-            selected = builtIn,
-            onSelect = { builtIn = it; BuiltInPlayer.setEnabled(ctx, it) },
+            options = listOf(false to "Off", true to "On"),
+            selected = remember,
+            onSelect = { remember = it; BuiltInPlayer.setRememberBrightness(ctx, it) },
         )
-        if (builtIn) {
-            GroupDivider()
-            var remember by remember { mutableStateOf(BuiltInPlayer.rememberBrightness(ctx)) }
-            ChoiceSetting(
-                title = "Remember brightness",
-                supporting = if (remember) {
-                    "Every video opens at the brightness you last set in the player."
-                } else {
-                    "The player starts at your phone's brightness."
-                },
-                options = listOf(false to "Off", true to "On"),
-                selected = remember,
-                onSelect = { remember = it; BuiltInPlayer.setRememberBrightness(ctx, it) },
-            )
-        }
     }
 }
 
 @Composable
-private fun PlaybackAddingSection(
+private fun PlaybackStreamingSection(
     state: UiState,
-    onDirectPlayDefault: (Boolean) -> Unit,
     onIdleDropMinutes: (Int) -> Unit,
-    onPlaybackMethod: (PlaybackMethod) -> Unit,
 ) {
-    SettingsGroup("Adding & streaming") {
-        ChoiceSetting(
-            title = "When adding a torrent",
-            supporting = if (state.directPlayDefault) {
-                "Direct Play streams the video from RAM and saves only what makes it open fast."
-            } else {
-                "Download saves the selected files for offline play."
-            } + " Both stay available each time.",
-            options = Policy.settings.directPlayDefault.options.zip(Policy.settings.directPlayDefault.optionLabels),
-            selected = state.directPlayDefault,
-            onSelect = onDirectPlayDefault,
-        )
-        GroupDivider()
+    SettingsGroup("Streaming") {
         ChoiceSetting(
             title = "Stop idle Direct Play",
-            supporting = "Frees memory when the player is closed and nothing has played for this long. Play starts it again.",
+            supporting = "Frees memory when the player is closed and nothing has played for this long.",
             options = Policy.settings.idleDropMinutes.options.zip(Policy.settings.idleDropMinutes.optionLabels),
             selected = state.idleDropMinutes,
             onSelect = onIdleDropMinutes,
-        )
-        GroupDivider()
-        ChoiceSetting(
-            title = "How players get the video",
-            supporting = if (state.playbackMethod == PlaybackMethod.CONTENT_URI) {
-                "File proxy: the older way, through Android's file access. Try it if a player cannot open the stream."
-            } else {
-                "Stream: the player reads from the engine on this phone. Fastest seeking."
-            } + " Finished downloads always open from the saved file.",
-            options = Policy.settings.playbackMethod.options.map(PlaybackMethod::valueOf)
-                .zip(Policy.settings.playbackMethod.optionLabels),
-            selected = state.playbackMethod,
-            onSelect = onPlaybackMethod,
         )
     }
 }
@@ -515,26 +478,6 @@ private fun PlaybackPowerSection(
             },
             checked = state.pauseOnLowBattery,
             onCheckedChange = onPauseOnLowBattery,
-        )
-    }
-}
-
-@Composable
-private fun AppearanceLibrarySection(
-    state: UiState,
-    onHomeLayout: (HomeLayout) -> Unit,
-) {
-    SettingsGroup("Library") {
-        ChoiceSetting(
-            title = "Home layout",
-            supporting = when (state.homeLayout) {
-                HomeLayout.Big -> "Large picture cards on the library."
-                HomeLayout.Small -> "Denser rows with thumbnail, title, and status."
-            },
-            options = listOf(HomeLayout.Big to "Big", HomeLayout.Small to "Small"),
-            selected = state.homeLayout,
-            onSelect = onHomeLayout,
-            segmented = true,
         )
     }
 }
@@ -746,15 +689,6 @@ private fun ConnectionsSection(
                 modifier = Modifier.fillMaxWidth(),
             )
         }
-        GroupDivider()
-        SettingRow(
-            title = "Incoming port",
-            supporting = if (state.listenPort > 0) {
-                "${state.listenPort}, forwarded by the router when it allows it."
-            } else {
-                "Not ready yet."
-            },
-        )
     }
 }
 
@@ -766,7 +700,7 @@ private fun SeedingMainSection(
     SettingsGroup("Seeding") {
         SwitchSetting(
             title = "Seed finished downloads",
-            supporting = "While a torrent is still downloading, the app already uploads pieces back to the swarm with no speed cap. Turn this on to keep sharing after it finishes, until a limit below. Pauses while a video plays.",
+            supporting = "Keep sharing saved videos from History after they finish. Pauses while a video plays.",
             checked = state.seedingEnabled,
             onCheckedChange = onSeeding,
         )
@@ -813,72 +747,38 @@ private fun SeedingConditionsSection(
     onSeedCharging: (Boolean) -> Unit,
 ) {
     SettingsGroup("When to seed") {
-        SwitchSetting("Only on Wi-Fi", null, state.seedWiFiOnly, onSeedWiFi)
+        SwitchSetting(
+            title = "Only on Wi-Fi",
+            supporting = "Turn off to allow seeding on mobile data as well.",
+            checked = state.seedWiFiOnly,
+            onCheckedChange = onSeedWiFi,
+        )
         GroupDivider()
         SwitchSetting("Only while charging", null, state.seedChargingOnly, onSeedCharging)
     }
 }
 
 @Composable
-private fun MaintenanceRoutineSection(
+private fun StorageCleanupSection(
     state: UiState,
     onCleanup: () -> Unit,
-    onStopAll: () -> Unit,
-    onStopAllAndExit: () -> Unit,
+    onClearAll: () -> Unit,
 ) {
     val reclaimable = state.cacheBytes +
         (state.nativeCacheSummary?.categories?.sumOf { it.reclaimableBytes } ?: 0L)
-    val hasActiveTransfers = state.library.any { it.engineId != null && !it.isDeleting }
 
-    SettingsGroup("Routine") {
+    SettingsGroup("Cleanup") {
         SettingRow(
             title = "Clear cache",
-            supporting = "${formatBytes(reclaimable)} of previews and engine caches. Saved downloads are kept.",
+            supporting = "${formatBytes(reclaimable)} of previews and temporary data. Saved videos are kept.",
             enabled = reclaimable > 0L,
             onClick = onCleanup,
         )
         GroupDivider()
         SettingRow(
-            title = "Stop all transfers",
-            supporting = "Disconnects peers. Saved files are kept.",
-            enabled = hasActiveTransfers,
-            onClick = onStopAll,
-        )
-        GroupDivider()
-        SettingRow(
-            title = "Shut down",
-            supporting = "Stops transfers and closes the app.",
-            onClick = onStopAllAndExit,
-        )
-    }
-}
-
-@Composable
-private fun MaintenanceDangerSection(onClearAll: () -> Unit) {
-    SettingsGroup("Danger") {
-        SettingRow(
             title = "Delete all downloaded files",
-            supporting = "Permanently erases every saved download from this phone after you confirm. The library list stays.",
+            supporting = "Permanently removes every saved download from this device.",
             onClick = onClearAll,
-        )
-    }
-}
-
-@Composable
-private fun ExperimentalSection(state: UiState, onAntiDpi: (Boolean) -> Unit) {
-    SettingsCard {
-        SwitchSetting(
-            title = "Anti-DPI",
-            supporting = when {
-                !state.antiDpiEnabled ->
-                    "For networks that block torrents. Not working in this version yet."
-                state.bypassStatus?.error != null -> "Not running: ${state.bypassStatus.error}."
-                state.bypassStatus?.active == true ->
-                    "On for new TCP peer connections. It does not hide your address."
-                else -> "Turning on…"
-            },
-            checked = state.antiDpiEnabled,
-            onCheckedChange = onAntiDpi,
         )
     }
 }
@@ -909,8 +809,6 @@ private fun AboutSection() {
             title = "Version",
             supporting = "${androidx.compose.ui.res.stringResource(R.string.app_name)} ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
         )
-        GroupDivider()
-        SettingRow(title = "Based on", supporting = "Torrent Player 2.8.1")
     }
 }
 

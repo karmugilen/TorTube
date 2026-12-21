@@ -5,7 +5,7 @@
   "settings": {
     "_source": "android/app/src/main/java/webtor/app/UiModels.kt (UiState defaults), LibrarySession.kt start() (settings.get* defaults and coerceIn ranges, setDownloadRateKiB options), SettingsScreen.kt (what is shown and its choices), PlayerActivity.kt (BuiltInPlayer, rememberBrightness). Keys are the Android SharedPreferences keys. 'platforms' lists the apps that have the setting (default: both). Ranges: 'min'/'max' clamp a saved value; with only 'options', a saved value outside them falls back to the default.",
 
-    "directPlayDefault": { "default": false, "visible": true, "group": "downloads", "label": "When adding a torrent", "options": [false, true], "optionLabels": ["Download", "Direct Play"] },
+    "directPlayDefault": { "default": true, "visible": true, "group": "downloads", "label": "When adding a torrent", "options": [true, false], "optionLabels": ["Direct Play", "Download"] },
 
     "idleDropMinutes": { "default": 15, "visible": true, "group": "playback", "label": "Stop idle Direct Play", "unit": "minutes", "min": 0, "max": 240, "options": [0, 5, 15, 30], "optionLabels": ["Off", "5 min", "15 min", "30 min"] },
     "playbackMethod": { "default": "HTTP", "visible": true, "group": "playback", "label": "How players get the video", "options": ["HTTP", "CONTENT_URI"], "optionLabels": ["Stream", "File proxy"], "platforms": ["android"] },

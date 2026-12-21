@@ -2,7 +2,9 @@ package kar.tortube
 
 import kar.tortube.core.TorrentStatus
 
-enum class Screen { Library, Prepare, Settings, Files }
+enum class Screen { Library, Prepare, Settings, Files, Search }
+
+enum class MainTab { Home, Trending, Search, Library }
 
 data class PrepareDraft(
     val engineId: String,
@@ -20,6 +22,12 @@ data class DeleteRequest(
     val title: String,
 )
 
+data class OpeningStream(
+    val source: String,
+    val title: String,
+    val status: String = "Connecting to peers…",
+)
+
 enum class AppTheme { AMOLED, AERO, ANTIQUITY, RETRO, WADA }
 
 /** Home library card density. Persisted as settings key `homeLayout` ("Big" / "Small"). */
@@ -27,11 +35,13 @@ enum class HomeLayout { Big, Small }
 
 data class UiState(
     val screen: Screen = Screen.Library,
+    val activeTab: MainTab = if (BuildConfig.PERSONAL) MainTab.Home else MainTab.Search,
     val openTorrentKey: String? = null,
     val engineReady: Boolean = false,
     val statusLine: String = "Starting download engine…",
     val library: List<DownloadEntry> = emptyList(),
     val addSheetOpen: Boolean = false,
+    val openingStream: OpeningStream? = null,
     val magnetDraft: String = "",
     /** What the add sheet is doing before the engine has the torrent, such as downloading a .torrent link. */
     val sourceStatus: String? = null,
@@ -160,7 +170,7 @@ fun LibraryFilter.label(): String = when (this) {
 }
 
 fun LibraryFilter.emptyTitle(): String = when (this) {
-    LibraryFilter.ALL -> "No downloads"
+    LibraryFilter.ALL -> "Nothing watched yet"
     LibraryFilter.ACTIVE -> "No active downloads"
     LibraryFilter.READY -> "No ready downloads"
     LibraryFilter.NEEDS_ATTENTION -> "Nothing needs attention"

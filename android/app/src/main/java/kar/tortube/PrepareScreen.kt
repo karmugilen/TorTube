@@ -50,16 +50,13 @@ fun PrepareScreen(
     onStart: () -> Unit,
     onCancel: () -> Unit,
     onDirectPlay: () -> Unit,
-    directPlayDefault: Boolean = false,
+    directPlayDefault: Boolean = true,
 ) {
     BackHandler(onBack = onCancel)
     val torrent = draft.torrent
     val ready = torrent?.ready == true
     val selectedSize = torrent?.files?.filter { it.index in draft.selected }?.sumOf { it.length } ?: 0L
-    val storageKnown = freeBytes >= 0
-    val insufficientSpace = storageKnown && freeBytes < selectedSize
     val canChoose = ready && !draft.busy && draft.selected.isNotEmpty()
-    val canStart = canChoose && (directPlayDefault || !insufficientSpace)
     val isTv = LocalIsTv.current
     val horizontalPad = if (isTv) 48.dp else 20.dp
     Scaffold(
@@ -94,48 +91,16 @@ fun PrepareScreen(
                         .padding(horizontal = horizontalPad, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (insufficientSpace) {
-                        Text(
-                            "Not enough storage to download ${formatBytes(selectedSize)}.",
-                            color = MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
                     draft.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                    val primaryButton: @Composable (Modifier) -> Unit = { mod ->
-                        Button(
-                            onClick = if (directPlayDefault) onDirectPlay else onStart,
-                            enabled = canStart,
-                            modifier = mod
-                                .heightIn(min = 48.dp)
-                                .tvFocusRing(shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp)),
-                        ) {
-                            Text(if (directPlayDefault) "Watch now (Direct Play)" else "Save for offline (Download)", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                    val secondaryButton: @Composable (Modifier) -> Unit = { mod ->
-                        OutlinedButton(
-                            onClick = if (directPlayDefault) onStart else onDirectPlay,
-                            enabled = canChoose && (!directPlayDefault || !insufficientSpace),
-                            modifier = mod
-                                .heightIn(min = 48.dp)
-                                .tvFocusRing(shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp)),
-                        ) {
-                            Text(
-                                if (directPlayDefault) "Save for offline (Download)" else "Watch now (Direct Play)",
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                    if (isTv || isTabletScreen()) {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            primaryButton(Modifier.weight(1f))
-                            secondaryButton(Modifier.weight(1f))
-                        }
-                    } else {
-                        primaryButton(Modifier.fillMaxWidth())
-                        secondaryButton(Modifier.fillMaxWidth())
+                    Button(
+                        onClick = onDirectPlay,
+                        enabled = canChoose,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .tvFocusRing(shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp)),
+                    ) {
+                        Text("Watch now", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -175,8 +140,7 @@ fun PrepareScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(torrent.name ?: "Torrent", style = MaterialTheme.typography.titleLarge)
                     Text(
-                        "${draft.selected.size} of ${torrent.files.size} files selected · ${formatBytes(selectedSize)}" +
-                            if (storageKnown) " · ${formatBytes(freeBytes)} free" else "",
+                        "${draft.selected.size} of ${torrent.files.size} files selected · ${formatBytes(selectedSize)}",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

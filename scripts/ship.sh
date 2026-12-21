@@ -80,16 +80,16 @@ export PATH="$HOME/.cargo/bin:$PATH" RUSTC_WRAPPER=
 
 # ---- 3. Unit tests: only the known failures may fail --------------------------
 step "3/8 Kotlin unit tests (log: $LOG)"
-( cd android && ./gradlew -q --no-configuration-cache :app:testDebugUnitTest -x :app:buildRustEngine ) >"$LOG" 2>&1 || true
+( cd android && ./gradlew -q --no-configuration-cache :app:testPublicDebugUnitTest -x :app:buildRustEngine ) >"$LOG" 2>&1 || true
 FAILED="$(python3 - <<'EOF'
 import glob, xml.etree.ElementTree as E
-for f in sorted(glob.glob("android/app/build/test-results/testDebugUnitTest/*.xml")):
+for f in sorted(glob.glob("android/app/build/test-results/testPublicDebugUnitTest/*.xml")):
     for t in E.parse(f).getroot().iter("testcase"):
         if t.find("failure") is not None or t.find("error") is not None:
             print(f'{t.get("classname")}.{t.get("name")}')
 EOF
 )"
-[ -n "$(ls android/app/build/test-results/testDebugUnitTest/*.xml 2>/dev/null)" ] || fail "tests did not run, see $LOG"
+[ -n "$(ls android/app/build/test-results/testPublicDebugUnitTest/*.xml 2>/dev/null)" ] || fail "tests did not run, see $LOG"
 NEW="$(comm -23 <(printf '%s\n' "$FAILED" | sed '/^$/d' | sort) <(grep -v '^#' "$KNOWN" | sed '/^$/d' | sort))"
 [ -z "$NEW" ] || fail "new test failures:
 $NEW"
@@ -97,10 +97,10 @@ echo "tests OK ($(printf '%s\n' "$FAILED" | sed '/^$/d' | wc -l) known failures,
 
 # ---- 4. Google Play bundle, checked before anything goes public ---------------
 step "4/8 Play bundle"
-( cd android && ./gradlew -q --no-configuration-cache clean :app:bundleRelease -Pwebtor.applicationId=$PLAY_PACKAGE ) >>"$LOG" 2>&1 ||
+( cd android && ./gradlew -q --no-configuration-cache clean :app:bundlePublicRelease -Pwebtor.applicationId=$PLAY_PACKAGE ) >>"$LOG" 2>&1 ||
     fail "bundle build failed, see $LOG"
 AAB="artifacts/torrent-player-$NAME.aab"
-cp android/app/build/outputs/bundle/release/app-release.aab "$AAB"
+cp android/app/build/outputs/bundle/publicRelease/app-public-release.aab "$AAB"
 SIG="$(keytool -printcert -jarfile "$AAB" | sed -n 's/.*SHA256: //p' | head -1 | tr -d ':' | tr 'A-F' 'a-f')"
 [ "$SIG" = "$SIGNER" ] || fail "$AAB is signed with $SIG, expected the release key $SIGNER"
 T="$(mktemp -d)"; unzip -q "$AAB" 'base/lib/*' -d "$T"

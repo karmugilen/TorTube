@@ -9,3 +9,14 @@
 
 # libmpv calls back into these from native code.
 -keep class dev.jdtech.mpv.** { *; }
+
+# Keep search models & suppress optional Ktor/OkHttp/Jsoup warnings.
+-keep class kar.tortube.search.domain.model.** { *; }
+-keep class kar.tortube.mesh.** { *; }
+-keep class com.awxkee.jxlcoder.** { *; }
+-keep class com.github.awxkee.jxlcoder.** { *; }
+-keep class org.webrtc.** { *; }
+-dontwarn org.webrtc.**
+-dontwarn io.ktor.**
+-dontwarn kotlinx.serialization.**
+-dontwarn org.slf4j.**

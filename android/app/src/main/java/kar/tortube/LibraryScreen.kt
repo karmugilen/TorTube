@@ -1,5 +1,6 @@
 package kar.tortube
 
+import androidx.core.graphics.drawable.toBitmap
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -71,6 +72,7 @@ import kotlinx.coroutines.withContext
 fun LibraryScreen(
     state: UiState,
     onAdd: () -> Unit,
+    onSearch: () -> Unit = {},
     onSettings: () -> Unit,
     onOpenFile: (() -> Unit)? = null,
     onPause: (DownloadEntry) -> Unit,
@@ -120,10 +122,21 @@ fun LibraryScreen(
         }
     }
     val activityLine = libraryActivityLine(state.library)
+    val normalDensity = androidx.compose.ui.platform.LocalDensity.current
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val appLogoBitmap = remember(ctx) {
+        runCatching {
+            ctx.packageManager
+                .getApplicationIcon(ctx.applicationInfo)
+                .toBitmap(96, 96)
+                .asImageBitmap()
+        }.getOrNull()
+    }
 
     CompactDensity {
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             if (inSelectionMode) {
@@ -173,90 +186,118 @@ fun LibraryScreen(
                     ),
                 )
             } else {
-                TopAppBar(
-                    modifier = if (isTv) Modifier.padding(horizontal = 24.dp, vertical = 8.dp) else Modifier,
-                    // Logo + name, like YouTube's header.
-                    title = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            androidx.compose.foundation.Image(
-                                androidx.compose.ui.res.painterResource(R.drawable.ic_brand),
-                                contentDescription = null,
-                                // Full-colour app logo (visible part of the launcher icon).
-                                modifier = Modifier.size(if (isTv) 28.dp else 24.dp),
-                            )
-                            Spacer(Modifier.width(if (isTv) 12.dp else 8.dp))
-                            Text(
-                                "TorTube",
-                                style = MaterialTheme.typography.titleMedium.copy(
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = if (isTv) 22.sp else 19.sp,
-                                    letterSpacing = (-0.6).sp,
+                CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides normalDensity) {
+                    Surface(color = MaterialTheme.colorScheme.background) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .statusBarsPadding()
+                                .height(56.dp)
+                                .padding(
+                                    start = if (isTv) 24.dp else 16.dp,
+                                    end = if (isTv) 24.dp else 6.dp,
                                 ),
-                            )
-                        }
-                    },
-                    actions = {
-                        if (isTv) {
-                            FilledTonalButton(
-                                onClick = onAdd,
-                                enabled = state.engineReady,
-                                modifier = Modifier
-                                    .padding(end = 8.dp)
-                                    .tvFocusRing(shape = RoundedCornerShape(20.dp)),
-                            ) {
-                                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Add download", fontWeight = FontWeight.Bold)
+                        ) {
+                            if (appLogoBitmap != null) {
+                                Image(
+                                    bitmap = appLogoBitmap,
+                                    contentDescription = "TorTube",
+                                    contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(RoundedCornerShape(8.dp)),
+                                )
+                                Spacer(Modifier.width(10.dp))
                             }
-                        } else {
-                            val layout = state.homeLayout
-                            IconButton(
-                                onClick = {
-                                    onHomeLayout(
-                                        if (layout == HomeLayout.Big) HomeLayout.Small else HomeLayout.Big,
-                                    )
-                                },
-                                modifier = Modifier.tvFocusRing(shape = CircleShape),
-                            ) {
-                                if (layout == HomeLayout.Big) {
+                            Text(
+                                text = "TorTube",
+                                fontSize = 21.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = (-0.3).sp,
+                                color = colors.onBackground,
+                                maxLines = 1,
+                            )
+                            Spacer(Modifier.weight(1f))
+                            if (isTv) {
+                                FilledTonalButton(
+                                    onClick = onSearch,
+                                    modifier = Modifier
+                                        .padding(end = 8.dp)
+                                        .tvFocusRing(shape = RoundedCornerShape(20.dp)),
+                                ) {
+                                    Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Search", fontWeight = FontWeight.Bold)
+                                }
+                                FilledTonalButton(
+                                    onClick = onAdd,
+                                    enabled = state.engineReady,
+                                    modifier = Modifier
+                                        .padding(end = 8.dp)
+                                        .tvFocusRing(shape = RoundedCornerShape(20.dp)),
+                                ) {
+                                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Add to network", fontWeight = FontWeight.Bold)
+                                }
+                            } else {
+                                IconButton(
+                                    onClick = onSearch,
+                                    modifier = Modifier.tvFocusRing(shape = CircleShape),
+                                ) {
                                     Icon(
-                                        Icons.Filled.ViewAgenda,
-                                        contentDescription = "Switch to small cards",
-                                    )
-                                } else {
-                                    Icon(
-                                        Icons.Filled.ViewModule,
-                                        contentDescription = "Switch to big cards",
+                                        Icons.Default.Search,
+                                        contentDescription = "Search torrents",
                                     )
                                 }
+                                val layout = state.homeLayout
+                                IconButton(
+                                    onClick = {
+                                        onHomeLayout(
+                                            if (layout == HomeLayout.Big) HomeLayout.Small else HomeLayout.Big,
+                                        )
+                                    },
+                                    modifier = Modifier.tvFocusRing(shape = CircleShape),
+                                ) {
+                                    if (layout == HomeLayout.Big) {
+                                        Icon(
+                                            Icons.Filled.ViewAgenda,
+                                            contentDescription = "Switch to small cards",
+                                        )
+                                    } else {
+                                        Icon(
+                                            Icons.Filled.ViewModule,
+                                            contentDescription = "Switch to big cards",
+                                        )
+                                    }
+                                }
+                            }
+                            IconButton(
+                                onClick = onSettings,
+                                modifier = Modifier.tvFocusRing(shape = CircleShape),
+                            ) {
+                                Icon(
+                                    Icons.Default.Settings,
+                                    contentDescription = "Settings",
+                                )
                             }
                         }
-                        IconButton(
-                            onClick = onSettings,
-                            modifier = Modifier.tvFocusRing(shape = CircleShape),
-                        ) {
-                            Icon(
-                                Icons.Default.Settings,
-                                contentDescription = "Settings",
-                            )
-                        }
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.background,
-                        titleContentColor = colors.onBackground,
-                        actionIconContentColor = colors.onBackground,
-                    ),
-                )
+                    }
+                }
             }
         },
         floatingActionButton = {
             if (!inSelectionMode && !isTv) {
                 ExtendedFloatingActionButton(
                     onClick = onAdd,
+                    modifier = Modifier
+                        .navigationBarsPadding()
+                        .padding(bottom = 86.dp),
                     icon = { Icon(Icons.Default.Add, contentDescription = null) },
                     text = {
                         Text(
-                            "Add download",
+                            "Add torrent",
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                         )
                     },
@@ -277,7 +318,7 @@ fun LibraryScreen(
                     .fillMaxSize()
                     .padding(padding),
                 contentPadding = if (isTv) PaddingValues(horizontal = 40.dp, vertical = 16.dp)
-                else PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = if (inSelectionMode) 12.dp else 88.dp),
+                else PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = if (inSelectionMode) 12.dp else NavPillClearance + 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
@@ -340,13 +381,13 @@ fun LibraryScreen(
                                 verticalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
                                 Text(
-                                    text = if (state.library.isEmpty()) "No downloads yet" else filter.emptyTitle(),
+                                    text = if (state.library.isEmpty()) "Nothing watched yet" else filter.emptyTitle(),
                                     style = MaterialTheme.typography.headlineSmall,
                                     textAlign = TextAlign.Center,
                                 )
                                 Text(
-                                    text = if (state.library.isEmpty()) "Add a magnet link, a link to a .torrent file, or a .torrent file from your device."
-                                    else "There are no downloads matching this filter.",
+                                    text = if (state.library.isEmpty()) "Play something from Home or Search, or paste a magnet link / open a .torrent file to start streaming."
+                                    else "There are no items matching this filter.",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = colors.onSurfaceVariant,
                                     textAlign = TextAlign.Center,
@@ -357,7 +398,7 @@ fun LibraryScreen(
                                             onClick = onAdd,
                                             enabled = state.engineReady,
                                             modifier = Modifier.tvFocusRing(shape = RoundedCornerShape(20.dp)),
-                                        ) { Text("Add magnet or link") }
+                                        ) { Text("Paste a link") }
                                         if (onOpenFile != null) {
                                             OutlinedButton(
                                                 onClick = onOpenFile,
@@ -536,12 +577,12 @@ fun LibraryScreen(
                             when {
                                 state.library.isEmpty() -> {
                                     Text(
-                                        text = "No downloads yet",
+                                        text = "Nothing watched yet",
                                         style = MaterialTheme.typography.headlineSmall,
                                         textAlign = TextAlign.Center,
                                     )
                                     Text(
-                                        text = "Add a magnet link, a link to a .torrent file, or a .torrent file from your device.",
+                                        text = "Play something from Home or Search, or paste a magnet link / open a .torrent file to start streaming.",
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = colors.onSurfaceVariant,
                                         textAlign = TextAlign.Center,
@@ -554,7 +595,7 @@ fun LibraryScreen(
                                 }
                                 query.isNotBlank() -> {
                                     Text(
-                                        text = "No matching downloads",
+                                        text = "No matching videos",
                                         style = MaterialTheme.typography.titleMedium,
                                         textAlign = TextAlign.Center,
                                     )
@@ -572,7 +613,7 @@ fun LibraryScreen(
                                         textAlign = TextAlign.Center,
                                     )
                                     Text(
-                                        text = "There are no downloads matching this filter.",
+                                        text = "There are no items matching this filter.",
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = colors.onSurfaceVariant,
                                         textAlign = TextAlign.Center,
