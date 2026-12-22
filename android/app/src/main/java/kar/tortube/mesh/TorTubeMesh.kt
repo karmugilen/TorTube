@@ -185,7 +185,8 @@ class TorTubeMesh(context: Context) {
     val sharingEnabled: StateFlow<Boolean> = _sharingEnabled.asStateFlow()
 
     private val _relayNodeEnabled = MutableStateFlow(
-        prefs.getBoolean(KEY_RELAY_NODE_ENABLED, BuildConfig.PERSONAL),
+        if (!BuildConfig.PERSONAL) _sharingEnabled.value
+        else prefs.getBoolean(KEY_RELAY_NODE_ENABLED, true),
     )
     val relayNodeEnabled: StateFlow<Boolean> = _relayNodeEnabled.asStateFlow()
 
@@ -456,17 +457,23 @@ class TorTubeMesh(context: Context) {
             }
         }
         wssSignaler.start { buildWssAnnouncePayloads() }
-        if (_relayNodeEnabled.value) {
+        if (shouldRunRelayService()) {
             MeshRelayService.start(appContext)
         }
     }
 
+    private fun shouldRunRelayService(): Boolean =
+        if (!BuildConfig.PERSONAL) _sharingEnabled.value else (_sharingEnabled.value && _relayNodeEnabled.value)
+
+    fun isPresencePaused(): Boolean = presencePaused
+
     /** Enables or disables 24/7 foreground Mesh Relay Node mode (keeps mesh alive with screen off). */
     fun setRelayNodeEnabled(enabled: Boolean) {
-        if (_relayNodeEnabled.value == enabled) return
-        _relayNodeEnabled.value = enabled
-        prefs.edit().putBoolean(KEY_RELAY_NODE_ENABLED, enabled).apply()
-        if (enabled) {
+        val effective = if (!BuildConfig.PERSONAL) _sharingEnabled.value else enabled
+        if (_relayNodeEnabled.value == effective) return
+        _relayNodeEnabled.value = effective
+        prefs.edit().putBoolean(KEY_RELAY_NODE_ENABLED, effective).apply()
+        if (effective && _sharingEnabled.value) {
             MeshRelayService.start(appContext)
             setForegroundPresence(true)
         } else {
@@ -520,7 +527,12 @@ class TorTubeMesh(context: Context) {
     fun setSharingEnabled(enabled: Boolean) {
         _sharingEnabled.value = enabled
         prefs.edit().putBoolean(KEY_SHARING_ENABLED, enabled).apply()
+        if (!BuildConfig.PERSONAL) {
+            _relayNodeEnabled.value = enabled
+            prefs.edit().putBoolean(KEY_RELAY_NODE_ENABLED, enabled).apply()
+        }
         if (!enabled) {
+            MeshRelayService.stop(appContext)
             announceOffline(keepSignalerRunning = true)
         } else {
             setForegroundPresence(true)
@@ -566,21 +578,32 @@ class TorTubeMesh(context: Context) {
      */
     fun setForegroundPresence(active: Boolean, ensureRelayService: Boolean = true) {
         if (active) {
-            if (ensureRelayService && _relayNodeEnabled.value) {
+            if (ensureRelayService && shouldRunRelayService()) {
                 MeshRelayService.start(appContext)
             }
             if (!presencePaused) return
             presencePaused = false
+            wssSignaler.start { buildWssAnnouncePayloads() }
             wssSignaler.setPaused(false) { buildWssAnnouncePayloads() }
             scope.launch { refreshNow() }
         } else {
-            // Keep running 24/7 in background when user enabled Mesh Relay Node mode
-            if (_relayNodeEnabled.value) return
+            // Keep running 24/7 in background when Mesh Relay Node mode is active
+            if (shouldRunRelayService()) return
             if (presencePaused) return
             presencePaused = true
             announceOffline(keepSignalerRunning = true)
             wssSignaler.setPaused(true)
         }
+    }
+
+    /**
+     * Stops mesh networking and background relay for app exit (e.g. notification Stop button)
+     * WITHOUT disabling persisted sharing/relay preferences, so reopening the app restores both.
+     */
+    fun stopForAppExit() {
+        presencePaused = true
+        MeshRelayService.stop(appContext)
+        announceOffline(keepSignalerRunning = false)
     }
 
     /** Immediately notifies connected peers that this device is leaving the mesh. */

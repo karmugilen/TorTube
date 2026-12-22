@@ -2143,7 +2143,7 @@ class LibrarySession(
     fun stopAllAndExit(onFinished: (() -> Unit)? = null) {
         (app.applicationContext as? WebtorApp)?.let { wt ->
             wt.httpPlaybackLease.clear()
-            wt.mesh.announceOffline()
+            wt.mesh.stopForAppExit()
         }
         if (isShuttingDown.getAndSet(true)) return
         serviceSuppressed = true
@@ -2232,7 +2232,7 @@ class LibrarySession(
                 }
                 PlayService.stop(app)
                 shutdownComplete = true
-                (app as? WebtorApp)?.currentActivity()?.finish()
+                (app as? WebtorApp)?.finishAllActivities()
                 onFinished?.invoke()
             }
         }
