@@ -37,6 +37,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -90,7 +92,7 @@ fun TorTubeNavPill(
                 NavPillAddAction(
                     label = "Add",
                     onClick = onAddToMesh,
-                    modifier = Modifier.weight(0.95f),
+                    modifier = Modifier.weight(1f),
                 )
                 NavPillItem(
                     label = "Search",
@@ -120,7 +122,7 @@ fun TorTubeNavPill(
                 NavPillAddAction(
                     label = "Add to Mesh",
                     onClick = onAddToMesh,
-                    modifier = Modifier.weight(1.15f),
+                    modifier = Modifier.weight(1f),
                 )
                 NavPillItem(
                     label = "History",
@@ -141,11 +143,10 @@ private fun NavPillAddAction(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val colors = MaterialTheme.colorScheme
+    val fg = MaterialTheme.colorScheme.onSurfaceVariant
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(50))
-            .background(colors.primaryContainer.copy(alpha = 0.85f))
             .clickable(role = Role.Button, onClick = onClick)
             .padding(vertical = 7.dp, horizontal = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -154,16 +155,19 @@ private fun NavPillAddAction(
         Icon(
             imageVector = Icons.Filled.Add,
             contentDescription = label,
-            tint = colors.onPrimaryContainer,
+            tint = fg,
             modifier = Modifier.size(21.dp),
         )
         Text(
             text = label,
             fontSize = 11.sp,
             lineHeight = 13.sp,
-            fontWeight = FontWeight.Bold,
-            color = colors.onPrimaryContainer,
+            fontWeight = FontWeight.Medium,
+            color = fg,
             maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
         )
     }
 }
@@ -206,6 +210,9 @@ private fun NavPillItem(
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
             color = fg,
             maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
         )
     }
 }
