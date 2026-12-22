@@ -12,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -33,6 +34,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ripple
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -370,6 +372,36 @@ class MainActivity : ComponentActivity() {
                         val hash = remember(opening.source) {
                             kar.tortube.search.MediaMetadataParser.extractInfoHash(opening.source)
                         }
+                        val meshCard = remember(hash) {
+                            hash?.let { h -> mesh.cards.value.firstOrNull { it.infoHash.equals(h, ignoreCase = true) } }
+                        }
+                        val resolvedTitle = remember(opening.title, meshCard) {
+                            val candidate = opening.title.takeIf { it.isNotBlank() && it != "Starting video…" }
+                                ?: meshCard?.title?.takeIf { it.isNotBlank() }
+                                ?: opening.title
+                            candidate
+                        }
+                        val metaLine = remember(meshCard, resolvedTitle) {
+                            val parts = buildList {
+                                val res = meshCard?.resolution?.takeIf { it.isNotBlank() }
+                                    ?: kar.tortube.search.MediaMetadataParser.parse(resolvedTitle).resolution
+                                val codec = meshCard?.codec?.takeIf { it.isNotBlank() }
+                                    ?: kar.tortube.search.MediaMetadataParser.parse(resolvedTitle).codec
+                                val size = meshCard?.sizeLabel?.takeIf { it.isNotBlank() }
+                                if (res != null) add(res)
+                                if (codec != null) add(codec)
+                                if (size != null) add(size)
+                            }
+                            parts.joinToString(" · ")
+                        }
+                        var elapsedSec by remember(opening.source) { mutableStateOf(0) }
+                        LaunchedEffect(opening.source) {
+                            elapsedSec = 0
+                            while (true) {
+                                kotlinx.coroutines.delay(1_000)
+                                elapsedSec++
+                            }
+                        }
                         val thumb by androidx.compose.runtime.produceState<android.graphics.Bitmap?>(
                             initialValue = if (BuildConfig.PERSONAL) {
                                 hash?.let { h ->
@@ -389,7 +421,7 @@ class MainActivity : ComponentActivity() {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.88f))
+                                .background(Color.Black.copy(alpha = 0.78f))
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null,
@@ -397,103 +429,127 @@ class MainActivity : ComponentActivity() {
                                 ),
                             contentAlignment = Alignment.Center,
                         ) {
-                            thumb?.takeIf { !it.isRecycled }?.let { bgBmp ->
+                            val bmp = thumb?.takeIf { !it.isRecycled }
+                            bmp?.let { bgBmp ->
                                 androidx.compose.foundation.Image(
                                     bitmap = bgBmp.asImageBitmap(),
                                     contentDescription = null,
                                     contentScale = androidx.compose.ui.layout.ContentScale.Crop,
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .alpha(0.22f),
+                                        .alpha(0.18f),
                                 )
                             }
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(16.dp),
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                tonalElevation = 6.dp,
+                                shadowElevation = 12.dp,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .widthIn(max = 380.dp)
+                                    .widthIn(max = 360.dp)
                                     .padding(horizontal = 24.dp),
                             ) {
-                                Surface(
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                    tonalElevation = 4.dp,
-                                    shadowElevation = 8.dp,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .aspectRatio(16f / 9f),
-                                ) {
-                                    Box(Modifier.fillMaxSize()) {
-                                        val bmp = thumb?.takeIf { !it.isRecycled }
-                                        if (bmp != null) {
-                                            androidx.compose.foundation.Image(
-                                                bitmap = bmp.asImageBitmap(),
-                                                contentDescription = opening.title,
-                                                contentScale = androidx.compose.ui.layout.ContentScale.Crop,
-                                                modifier = Modifier.fillMaxSize(),
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    if (bmp != null) {
+                                        androidx.compose.foundation.Image(
+                                            bitmap = bmp.asImageBitmap(),
+                                            contentDescription = resolvedTitle,
+                                            contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .aspectRatio(16f / 9f),
+                                        )
+                                    }
+                                    Column(
+                                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 20.dp, vertical = 18.dp),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.Top,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            androidx.compose.material3.CircularProgressIndicator(
+                                                color = MaterialTheme.colorScheme.primary,
+                                                strokeWidth = 2.5.dp,
+                                                modifier = Modifier
+                                                    .padding(top = 3.dp)
+                                                    .size(20.dp),
                                             )
-                                        } else {
-                                            Box(
-                                                Modifier
-                                                    .fillMaxSize()
-                                                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
-                                                contentAlignment = Alignment.Center,
+                                            Column(
+                                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                                                modifier = Modifier.weight(1f),
                                             ) {
-                                                Icon(
-                                                    imageVector = Icons.Filled.Movie,
-                                                    contentDescription = null,
-                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-                                                    modifier = Modifier.size(48.dp),
+                                                Text(
+                                                    text = resolvedTitle,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    maxLines = 2,
+                                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                                )
+                                                if (metaLine.isNotEmpty()) {
+                                                    Text(
+                                                        text = metaLine,
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 1,
+                                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Column(
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            androidx.compose.material3.LinearProgressIndicator(
+                                                color = MaterialTheme.colorScheme.primary,
+                                                trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(4.dp)
+                                                    .clip(RoundedCornerShape(999.dp)),
+                                            )
+                                            Row(
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                modifier = Modifier.fillMaxWidth(),
+                                            ) {
+                                                Text(
+                                                    text = state.sourceStatus ?: opening.status,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                Text(
+                                                    text = "${elapsedSec}s",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
                                                 )
                                             }
                                         }
-                                        androidx.compose.material3.LinearProgressIndicator(
-                                            color = MaterialTheme.colorScheme.primary,
-                                            trackColor = Color.Black.copy(alpha = 0.35f),
-                                            modifier = Modifier
-                                                .align(Alignment.BottomCenter)
-                                                .fillMaxWidth()
-                                                .height(4.dp),
-                                        )
+                                        androidx.compose.material3.OutlinedButton(
+                                            onClick = session::cancelOpeningStream,
+                                            shape = RoundedCornerShape(12.dp),
+                                            border = BorderStroke(
+                                                1.dp,
+                                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                                            ),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Text(
+                                                text = "Cancel",
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
                                     }
-                                }
-                                Text(
-                                    text = opening.title,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = Color.White,
-                                    maxLines = 2,
-                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                                )
-                                Surface(
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = MaterialTheme.colorScheme.secondaryContainer,
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                                    ) {
-                                        androidx.compose.material3.CircularProgressIndicator(
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                            strokeWidth = 2.dp,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                        Text(
-                                            text = state.sourceStatus ?: opening.status,
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                            maxLines = 1,
-                                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                                androidx.compose.material3.FilledTonalButton(
-                                    onClick = session::cancelOpeningStream,
-                                ) {
-                                    Text("Cancel")
                                 }
                             }
                         }
