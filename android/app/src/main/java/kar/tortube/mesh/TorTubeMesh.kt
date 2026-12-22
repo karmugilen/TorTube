@@ -292,6 +292,8 @@ class TorTubeMesh(context: Context) {
     private val seenSearchIds = ConcurrentHashMap<String, Long>()
     private val searchForwardOrigin = ConcurrentHashMap<String, SearchOrigin>()
     private val gossipDiverseCursor = AtomicInteger(0)
+    private val catalogSaveScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val emitCardsScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
     // In-flight progressive HD JXL thumbnail downloads from peers
     private val thumbDownloads = ConcurrentHashMap<String, ThumbDownloadSession>()
     // In-flight pinned starting/ending piece downloads from peers ("infoHash:pieceIndex")
@@ -3078,6 +3080,15 @@ class TorTubeMesh(context: Context) {
     }
 
     private fun emitCards() {
+        if (!emitCardsScheduled.compareAndSet(false, true)) return
+        scope.launch(Dispatchers.Default) {
+            delay(350L)
+            emitCardsScheduled.set(false)
+            emitCardsNow()
+        }
+    }
+
+    private fun emitCardsNow() {
         _cards.value = cardMap.values
             .sortedWith(compareByDescending<MeshVideoCard> { it.watchersCount }.thenByDescending { it.updatedAtMs })
     }
@@ -3199,13 +3210,22 @@ class TorTubeMesh(context: Context) {
                 loadedAny = true
             }
             if (loadedAny) {
-                emitCards()
+                emitCardsNow()
                 updateStatus()
             }
         }
     }
 
     private fun saveCatalogToDisk() {
+        if (!catalogSaveScheduled.compareAndSet(false, true)) return
+        scope.launch(Dispatchers.IO) {
+            delay(5_000L)
+            catalogSaveScheduled.set(false)
+            writeCatalogToDiskNow()
+        }
+    }
+
+    private fun writeCatalogToDiskNow() {
         runCatching {
             val sorted = cardMap.values.sortedByDescending { it.updatedAtMs }
             relayStore.writeCatalogLines(
