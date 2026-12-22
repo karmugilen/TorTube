@@ -423,7 +423,8 @@ class MeshRelayStore(
             val dropCount = ((bytesToFree + avgCardBytes - 1L) / avgCardBytes)
                 .toInt()
                 .coerceIn(1, (curCount - 1).coerceAtLeast(1))
-            evictedCardHashes.addAll(catalogDb.evictColdest(dropCount))
+            val selfPrefix = MeshHashMath.prefix32(selfPeerId)
+            evictedCardHashes.addAll(catalogDb.evictColdest(dropCount, selfPrefix))
         }
         return evictedCardHashes
     }

@@ -17,6 +17,7 @@ import kar.tortube.search.domain.model.MagnetUri
 import kar.tortube.search.domain.model.Torrent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,6 +25,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -328,6 +331,21 @@ class TorTubeMesh(context: Context) {
     private val wssThumbBuffers = ConcurrentHashMap<String, Array<ByteArray?>>()
     private val tcpThumbInFlight = ConcurrentHashMap.newKeySet<String>()
     private val rtcThumbReqAt = ConcurrentHashMap<String, Long>()
+    private val selfNodePrefix: Int = MeshHashMath.prefix32(selfPeerId)
+    private val bloomCapablePeers = ConcurrentHashMap<String, Long>()
+    private val lastSyncedRemoteDigest = ConcurrentHashMap<String, Pair<Int, Long>>()
+    private val lastRemoteDigest = ConcurrentHashMap<String, CatalogDigest>()
+    private val bloomServeAt = ConcurrentHashMap<String, Long>()
+    private val activeDeltaSenders = ConcurrentHashMap<String, Job>()
+    private val outboundDeltaSemaphore = Semaphore(2)
+    private val syncLockMutex = Any()
+    @Volatile private var activeSyncPullPeer: String? = null
+    @Volatile private var activeSyncPullStartedAtMs: Long = 0L
+    @Volatile private var lastDeltaChunkAtMs: Long = 0L
+    @Volatile private var activeSyncPullCardsReceived: Int = 0
+    private val pendingSyncPeers = LinkedHashSet<String>()
+    private val scrapeCursor = AtomicInteger(0)
+    @Volatile private var lastDigestResyncAtMs: Long = 0L
 
     private val rtcTransport: WebRtcMeshTransport = WebRtcMeshTransport(
         appContext = appContext,
@@ -348,17 +366,27 @@ class TorTubeMesh(context: Context) {
         onChannelOpened = { remotePeerId ->
             updateStatus()
             if (_sharingEnabled.value && !presencePaused) {
-                scope.launch {
-                    // Direct encrypted WebRTC DataChannel is open: stream up to 100 cards
-                    // peer-to-peer with ZERO load on public WSS trackers!
-                    val cards = pickWssRotatingCards(100)
+                scope.launch(Dispatchers.IO) {
+                    // 1. Fast-path: send 20-byte catalog digest (0x05) immediately.
+                    // Equal peers finish in 20 bytes; differing peers negotiate Bloom + Zstd delta sync.
+                    sendDigestToPeer(remotePeerId)
+                    // 2. Backward compatibility for v1.0.3 / v1.0.4 peers: wait 3.5s for a binary
+                    // digest/Bloom frame; only if none arrives, fall back to a small legacy JSON trickle.
+                    delay(3_500)
+                    if (!rtcTransport.isPeerOpen(remotePeerId)) return@launch
+                    if (bloomCapablePeers.containsKey(remotePeerId)) return@launch
+                    val cards = pickWssRotatingCards(40)
                     for (card in cards) {
-                        if (!rtcTransport.isPeerOpen(remotePeerId)) break
+                        if (!rtcTransport.isPeerOpen(remotePeerId) || bloomCapablePeers.containsKey(remotePeerId)) break
                         rtcTransport.sendText(remotePeerId, buildCardJson(card, type = "card").toString())
                         delay(10)
                     }
                 }
             }
+        },
+        onChannelClosed = { remotePeerId ->
+            activeDeltaSenders.remove(remotePeerId)?.cancel()
+            releaseSyncPullLock(remotePeerId)
         },
         onTextFrame = { remotePeerId, jsonText ->
             handleDirectRtcFrame(remotePeerId, jsonText)
@@ -377,6 +405,18 @@ class TorTubeMesh(context: Context) {
                 clearProgressiveState(infoHash)
                 onHighResThumbCached(infoHash, jxlBytes.size)
             }
+        },
+        onSyncDigest = { remotePeerId, payload ->
+            handleSyncDigest(remotePeerId, payload)
+        },
+        onBloomOffer = { remotePeerId, payload ->
+            handleBloomOffer(remotePeerId, payload)
+        },
+        onDeltaChunk = { remotePeerId, compressedPayload ->
+            handleDeltaChunk(remotePeerId, compressedPayload)
+        },
+        onDeltaEnd = { remotePeerId ->
+            handleDeltaEnd(remotePeerId)
         },
     )
 
@@ -1763,7 +1803,8 @@ class TorTubeMesh(context: Context) {
     private suspend fun scrapeCatalogSeeders(force: Boolean = false) {
         val now = System.currentTimeMillis()
         if (!force && now - lastScrapeAtMs < SCRAPE_INTERVAL_MS) return
-        val hashes = catalogDb.getTopHashesForScrape(40)
+        val offset = scrapeCursor.getAndAdd(40) and 0x7fffffff
+        val hashes = catalogDb.getTopHashesForScrape(40, offset)
         if (hashes.isEmpty()) return
         lastScrapeAtMs = now
         val results = runCatching { UdpTrackerScraper.scrape(hashes) }.getOrDefault(emptyMap())
@@ -1810,6 +1851,13 @@ class TorTubeMesh(context: Context) {
                         broadcastMeshFrame(pulseMsg)
                     }
                     gossipTopCards()
+                    checkSyncPullWatchdog()
+                    if (now - lastDigestResyncAtMs >= DIGEST_RESYNC_INTERVAL_MS) {
+                        lastDigestResyncAtMs = now
+                        for (pid in rtcTransport.openPeerIds()) {
+                            sendDigestToPeer(pid)
+                        }
+                    }
                 }
                 retryPendingThumbDownloads()
                 scrapeCatalogSeeders(force = false)
@@ -2453,6 +2501,10 @@ class TorTubeMesh(context: Context) {
     }
 
     private fun removeRemotePeer(remotePeerId: String) {
+        activeDeltaSenders.remove(remotePeerId)?.cancel()
+        bloomCapablePeers.remove(remotePeerId)
+        lastRemoteDigest.remove(remotePeerId)
+        releaseSyncPullLock(remotePeerId)
         rtcTransport.closePeer(remotePeerId)
         val removed = verifiedPeers.remove(remotePeerId) != null
         var cardsChanged = false
@@ -2476,6 +2528,9 @@ class TorTubeMesh(context: Context) {
     }
 
     private fun mergeRemoteCard(incoming: MeshVideoCard, sender: InetSocketAddress?) {
+        val now = System.currentTimeMillis()
+        val safeTs = if (incoming.updatedAtMs in 1L..now) incoming.updatedAtMs else now
+        val safeSeeders = incoming.seedersCount.coerceIn(0, MeshDeltaCodec.MAX_REMOTE_SEEDERS)
         val existing = catalogDb.get(incoming.infoHash)
         val hasLocalHd = relayStore.hasThumb(incoming.infoHash)
         // Live watcher & holder counts come strictly from live peers (never stale gossip maxOf)
@@ -2486,6 +2541,8 @@ class TorTubeMesh(context: Context) {
                 hasHighResThumb = hasLocalHd,
                 watchersCount = liveWatchers,
                 holdersCount = liveHolders.coerceAtLeast(1),
+                seedersCount = safeSeeders,
+                updatedAtMs = safeTs,
             )
         } else {
             existing.copy(
@@ -2500,16 +2557,13 @@ class TorTubeMesh(context: Context) {
                 hasSubtitles = existing.hasSubtitles || incoming.hasSubtitles,
                 watchersCount = liveWatchers,
                 holdersCount = liveHolders,
-                seedersCount = maxOf(existing.seedersCount, incoming.seedersCount),
-                updatedAtMs = maxOf(existing.updatedAtMs, incoming.updatedAtMs),
+                seedersCount = maxOf(existing.seedersCount, safeSeeders),
+                updatedAtMs = maxOf(existing.updatedAtMs, safeTs),
             )
         }
         catalogDb.upsert(merged)
-        enforceRelayBudget()
         emitCards()
-        // Lazy on-scroll HD JXL fetch: do NOT eagerly download HD thumbnails for every background
-        // gossiped card. HD JXL thumbnails are fetched on-demand when the user scrolls near a card
-        // (or opens it), keeping each device's 100 MB relay store diverse & personal.
+        // Budget enforcement runs in the 10s periodic loop & post-delta-sync (avoiding per-card disk scans).
     }
 
     /**
@@ -2541,7 +2595,12 @@ class TorTubeMesh(context: Context) {
     }
 
     private fun gossipTopCards() {
-        val peers = verifiedPeers.values.map { it.address }.take(16)
+        // Only UDP-gossip to peers that have a real UDP address AND do NOT already have an open
+        // WebRTC DataChannel (WebRTC peers use zero-duplicate Digest + Bloom delta sync).
+        val peers = verifiedPeers.values
+            .filter { !it.address.isUnresolved && !rtcTransport.isPeerOpen(it.peerId) }
+            .map { it.address }
+            .take(16)
         if (peers.isEmpty()) return
         val selected = pickDiverseGossipCards(36)
         scope.launch {
@@ -2742,10 +2801,9 @@ class TorTubeMesh(context: Context) {
         if (!presencePaused && !rtcTransport.isPeerOpen(remotePeerId)) {
             rtcTransport.maybeConnect(remotePeerId)
         }
-        // Instant bidirectional cross-network sync: whenever a new remote peer appears or says "hello"/"bundle"
-        // over WSS, stream up to 10 rotating bundles (up to 60 cards!) paced smoothly via offers[0]
-        // so any peer quickly receives the full catalog (played + unplayed) without dropping WSS.
-        if (isNewPeer || msgType == "hello" || msgType == "bundle") {
+        // Instant bidirectional cross-network sync over WSS ONLY when WebRTC is NOT already open
+        // (once WebRTC is open, Bloom + Zstd delta sync handles it with zero WSS duplicate blasts).
+        if (!rtcTransport.isPeerOpen(remotePeerId) && (isNewPeer || msgType == "hello" || msgType == "bundle")) {
             val now = System.currentTimeMillis()
             val lastReply = wssLastReplyAt[remotePeerId] ?: 0L
             if (now - lastReply >= 15_000L) {
@@ -3005,11 +3063,267 @@ class TorTubeMesh(context: Context) {
         return map.size
     }
 
+    private fun computeStorageFillPct(): Int {
+        val budget = relayStore.budgetBytes().coerceAtLeast(1L)
+        return ((relayStore.usedBytes() * 100L) / budget).toInt().coerceIn(0, 100)
+    }
+
+    private fun buildLocalCatalogDigest(): CatalogDigest {
+        val (count, digest64) = catalogDb.computeCatalogDigest()
+        val fillPct = computeStorageFillPct()
+        val minHot = if (fillPct >= CatalogBloomFilter.NEAR_FULL_PCT) catalogDb.computeMinHotSeeders() else 0
+        return CatalogDigest(
+            count = count,
+            digest64 = digest64,
+            nodePrefix = selfNodePrefix,
+            fillPct = fillPct,
+            minHotSeeders = minHot,
+        )
+    }
+
+    private fun sendDigestToPeer(remotePeerId: String) {
+        if (!_sharingEnabled.value || presencePaused || !rtcTransport.isPeerOpen(remotePeerId)) return
+        val digest = buildLocalCatalogDigest()
+        rtcTransport.sendSyncDigest(remotePeerId, digest.encode())
+    }
+
+    private fun sendBloomOfferToPeer(remotePeerId: String) {
+        if (!_sharingEnabled.value || presencePaused || !rtcTransport.isPeerOpen(remotePeerId)) return
+        val count = catalogDb.count()
+        val fillPct = computeStorageFillPct()
+        val minHot = if (fillPct >= CatalogBloomFilter.NEAR_FULL_PCT) catalogDb.computeMinHotSeeders() else 0
+        val seed = trackerRandom.nextInt()
+        val filter = CatalogBloomFilter.createForCount(
+            expectedItems = count,
+            seed = seed,
+            nodePrefix = selfNodePrefix,
+            fillPct = fillPct,
+            minHotSeeders = minHot,
+        )
+        if (!filter.isEmptyFilter()) {
+            catalogDb.forEachInfoHash { ih -> filter.add(ih) }
+        }
+        val encoded = filter.encode()
+        Log.d(TAG, "Sending Bloom offer to ${remotePeerId.take(8)} (cards=$count, fill=$fillPct%, bytes=${encoded.size})")
+        rtcTransport.sendBloomOffer(remotePeerId, encoded)
+    }
+
+    private fun handleSyncDigest(remotePeerId: String, payload: ByteArray) {
+        if (!_sharingEnabled.value || presencePaused) return
+        val remote = CatalogDigest.decode(payload) ?: return
+        val now = System.currentTimeMillis()
+        bloomCapablePeers[remotePeerId] = now
+        lastRemoteDigest[remotePeerId] = remote
+        val syntheticAddr = verifiedPeers[remotePeerId]?.address
+            ?: InetSocketAddress.createUnresolved("webrtc", 0)
+        markPeerVerified(remotePeerId, syntheticAddr)
+
+        val local = buildLocalCatalogDigest()
+        val remoteKey = remote.count to remote.digest64
+        if ((remote.count == local.count && remote.digest64 == local.digest64) ||
+            lastSyncedRemoteDigest[remotePeerId] == remoteKey
+        ) {
+            Log.d(TAG, "Digest match with ${remotePeerId.take(8)} (cards=${remote.count}) — 0B sync")
+            return
+        }
+        if (remote.count <= 0) return
+
+        // Multi-Peer Sync Lock: pull from 1 peer at a time so 3 peers never blast the same 15k cards at once.
+        val shouldPullNow = synchronized(syncLockMutex) {
+            if (activeSyncPullPeer == null || activeSyncPullPeer == remotePeerId) {
+                activeSyncPullPeer = remotePeerId
+                activeSyncPullStartedAtMs = now
+                lastDeltaChunkAtMs = now
+                activeSyncPullCardsReceived = 0
+                pendingSyncPeers.remove(remotePeerId)
+                true
+            } else {
+                pendingSyncPeers.add(remotePeerId)
+                false
+            }
+        }
+        if (shouldPullNow) {
+            sendBloomOfferToPeer(remotePeerId)
+        }
+    }
+
+    private fun handleBloomOffer(remotePeerId: String, payload: ByteArray) {
+        if (!_sharingEnabled.value || presencePaused) return
+        val filter = CatalogBloomFilter.decode(payload) ?: return
+        val now = System.currentTimeMillis()
+        bloomCapablePeers[remotePeerId] = now
+        val syntheticAddr = verifiedPeers[remotePeerId]?.address
+            ?: InetSocketAddress.createUnresolved("webrtc", 0)
+        markPeerVerified(remotePeerId, syntheticAddr)
+
+        // Anti-DoS cooldown: at most 1 outbound Bloom diff per peer per 60s
+        val prevServe = bloomServeAt[remotePeerId] ?: 0L
+        if (now - prevServe < BLOOM_SERVE_COOLDOWN_MS) {
+            rtcTransport.sendDeltaEnd(remotePeerId)
+            return
+        }
+        bloomServeAt[remotePeerId] = now
+
+        activeDeltaSenders.remove(remotePeerId)?.cancel()
+        val job = scope.launch(Dispatchers.IO) {
+            outboundDeltaSemaphore.withPermit {
+                var offset = 0
+                var sentCards = 0
+                var sentChunks = 0
+                val missingBatch = ArrayList<MeshVideoCard>(DELTA_BATCH_CARDS)
+                try {
+                    while (isActive && rtcTransport.isPeerOpen(remotePeerId) && sentCards < MAX_DELTA_CARDS_PER_SYNC) {
+                        // Short paginated query: cursor closes BEFORE any compression/network delay (no WAL blocking)
+                        val page = catalogDb.getHealthOrderedPage(offset, 250)
+                        if (page.isEmpty()) break
+                        offset += page.size
+                        for (card in page) {
+                            if (isBlocked(card.infoHash)) continue
+                            if (!filter.acceptsCard(card.infoHash, card.seedersCount, card.watchersCount)) continue
+                            missingBatch.add(card)
+                            if (missingBatch.size >= DELTA_BATCH_CARDS || sentCards + missingBatch.size >= MAX_DELTA_CARDS_PER_SYNC) {
+                                if (!flushDeltaBatch(remotePeerId, missingBatch)) return@withPermit
+                                sentCards += missingBatch.size
+                                sentChunks++
+                                missingBatch.clear()
+                                if (sentCards >= MAX_DELTA_CARDS_PER_SYNC) break
+                            }
+                        }
+                    }
+                    if (missingBatch.isNotEmpty() && rtcTransport.isPeerOpen(remotePeerId)) {
+                        if (flushDeltaBatch(remotePeerId, missingBatch)) {
+                            sentCards += missingBatch.size
+                            sentChunks++
+                        }
+                        missingBatch.clear()
+                    }
+                } finally {
+                    if (rtcTransport.isPeerOpen(remotePeerId)) {
+                        rtcTransport.sendDeltaEnd(remotePeerId)
+                    }
+                    Log.d(TAG, "Bloom delta sent to ${remotePeerId.take(8)}: $sentCards cards in $sentChunks chunks")
+                }
+            }
+        }
+        activeDeltaSenders[remotePeerId] = job
+    }
+
+    private suspend fun flushDeltaBatch(remotePeerId: String, batch: List<MeshVideoCard>): Boolean {
+        val chunks = MeshDeltaCodec.encodeChunks(batch)
+        for (chunk in chunks) {
+            // Respect SCTP backpressure so we never silently drop frames or stall search
+            var waitedMs = 0L
+            while (rtcTransport.isPeerOpen(remotePeerId) && rtcTransport.bufferedAmount(remotePeerId) > DELTA_BACKPRESSURE_BYTES) {
+                delay(25)
+                waitedMs += 25
+                if (waitedMs > 8_000L) return false
+            }
+            if (!rtcTransport.isPeerOpen(remotePeerId)) return false
+            if (!rtcTransport.sendDeltaChunk(remotePeerId, chunk)) return false
+        }
+        return true
+    }
+
+    private fun handleDeltaChunk(remotePeerId: String, compressedPayload: ByteArray) {
+        if (!_sharingEnabled.value || presencePaused) return
+        val now = System.currentTimeMillis()
+        bloomCapablePeers[remotePeerId] = now
+        val accepted = synchronized(syncLockMutex) {
+            if (activeSyncPullPeer == null) {
+                activeSyncPullPeer = remotePeerId
+                activeSyncPullStartedAtMs = now
+                activeSyncPullCardsReceived = 0
+            }
+            if (activeSyncPullPeer != remotePeerId) return@synchronized false
+            if (activeSyncPullCardsReceived >= MAX_DELTA_CARDS_PER_SYNC) return@synchronized false
+            lastDeltaChunkAtMs = now
+            true
+        }
+        if (!accepted) return
+
+        val decoded = MeshDeltaCodec.decodeChunk(compressedPayload, remotePeerId, ::buildCanonicalMagnet)
+        if (decoded.isEmpty()) return
+        val valid = decoded.filter { !isBlocked(it.infoHash) }
+        if (valid.isEmpty()) return
+
+        val added = catalogDb.bulkInsertNew(valid)
+        synchronized(syncLockMutex) {
+            if (activeSyncPullPeer == remotePeerId) {
+                activeSyncPullCardsReceived += valid.size
+            }
+        }
+        if (added > 0) {
+            emitCards()
+            updateStatus()
+        }
+    }
+
+    private fun handleDeltaEnd(remotePeerId: String) {
+        lastRemoteDigest[remotePeerId]?.let { d ->
+            lastSyncedRemoteDigest[remotePeerId] = d.count to d.digest64
+        }
+        val wasHolder = releaseSyncPullLock(remotePeerId)
+        if (wasHolder) {
+            catalogDb.checkpointPassive()
+            if (enforceRelayBudget()) {
+                emitCards()
+            }
+            updateStatus()
+        }
+    }
+
+    private fun releaseSyncPullLock(remotePeerId: String): Boolean {
+        val nextPeer: String?
+        val released: Boolean
+        synchronized(syncLockMutex) {
+            pendingSyncPeers.remove(remotePeerId)
+            if (activeSyncPullPeer != remotePeerId) return false
+            activeSyncPullPeer = null
+            released = true
+            // Pick the queued open peer with the largest catalog next
+            nextPeer = pendingSyncPeers
+                .filter { rtcTransport.isPeerOpen(it) }
+                .maxByOrNull { lastRemoteDigest[it]?.count ?: 0 }
+            if (nextPeer != null) {
+                val now = System.currentTimeMillis()
+                activeSyncPullPeer = nextPeer
+                activeSyncPullStartedAtMs = now
+                lastDeltaChunkAtMs = now
+                activeSyncPullCardsReceived = 0
+                pendingSyncPeers.remove(nextPeer)
+            }
+        }
+        if (nextPeer != null) {
+            scope.launch(Dispatchers.IO) {
+                sendBloomOfferToPeer(nextPeer)
+            }
+        }
+        return released
+    }
+
+    private fun checkSyncPullWatchdog() {
+        val now = System.currentTimeMillis()
+        val stalePeer = synchronized(syncLockMutex) {
+            val holder = activeSyncPullPeer ?: return
+            val inactive = now - lastDeltaChunkAtMs > SYNC_PULL_IDLE_TIMEOUT_MS
+            val hardCap = now - activeSyncPullStartedAtMs > SYNC_PULL_HARD_TIMEOUT_MS
+            val closed = !rtcTransport.isPeerOpen(holder)
+            if (inactive || hardCap || closed) holder else null
+        }
+        if (stalePeer != null) {
+            Log.d(TAG, "Releasing stalled sync lock from ${stalePeer.take(8)}")
+            releaseSyncPullLock(stalePeer)
+        }
+    }
+
     private fun pruneStaleEntries() {
         rtcTransport.pruneStale()
         val now = System.currentTimeMillis()
         val peersBefore = verifiedPeers.size
-        verifiedPeers.entries.removeIf { now - it.value.lastSeenMs > VERIFIED_PEER_TTL_MS }
+        // Keep peers alive in verifiedPeers while their direct WebRTC DataChannel is OPEN
+        verifiedPeers.entries.removeIf { (pid, vp) ->
+            !rtcTransport.isPeerOpen(pid) && (now - vp.lastSeenMs > VERIFIED_PEER_TTL_MS)
+        }
         candidatePeers.entries.removeIf { now - it.value > CANDIDATE_TTL_MS }
         dhtNodes.entries.removeIf { now - it.value > DHT_NODE_TTL_MS }
         seenSearchIds.entries.removeIf { now - it.value > 60_000L }
@@ -3277,6 +3591,13 @@ class TorTubeMesh(context: Context) {
         private const val MAX_SEARCH_UDP_FANOUT = 48
         private const val MAX_CARDS_PER_PEER_PER_MIN = 300
         private const val SCRAPE_INTERVAL_MS = 5 * 60 * 1000L
+        private const val DIGEST_RESYNC_INTERVAL_MS = 5 * 60 * 1000L // 20-byte digest check every 5 min
+        private const val BLOOM_SERVE_COOLDOWN_MS = 60_000L // anti-DoS per-peer Bloom diff cooldown
+        private const val SYNC_PULL_IDLE_TIMEOUT_MS = 10_000L // release sync lock if sender stalls
+        private const val SYNC_PULL_HARD_TIMEOUT_MS = 45_000L // max duration per sync pull lock
+        private const val DELTA_BATCH_CARDS = 200
+        private const val MAX_DELTA_CARDS_PER_SYNC = 20_000
+        private const val DELTA_BACKPRESSURE_BYTES = 256_000L
         private const val TRACKER_ANNOUNCE_INTERVAL_MS = 2 * 60 * 1000L
 
         private val GLOBAL_UDP_TRACKERS = listOf(

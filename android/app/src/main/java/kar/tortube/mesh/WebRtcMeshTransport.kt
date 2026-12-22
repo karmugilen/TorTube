@@ -35,9 +35,14 @@ class WebRtcMeshTransport(
     private val selfPeerId: String,
     private val onSendSignal: (remotePeerId: String, type: String, sdp: String, relayUrl: String?, fromWssPeerId: String?, offerId: String?) -> Unit,
     private val onChannelOpened: (remotePeerId: String) -> Unit,
+    private val onChannelClosed: (remotePeerId: String) -> Unit = {},
     private val onTextFrame: (remotePeerId: String, jsonText: String) -> Unit,
     private val onThumbRequest: (remotePeerId: String, infoHash: String) -> Unit,
     private val onThumbResponse: (remotePeerId: String, infoHash: String, jxlBytes: ByteArray) -> Unit,
+    private val onSyncDigest: (remotePeerId: String, payload: ByteArray) -> Unit = { _, _ -> },
+    private val onBloomOffer: (remotePeerId: String, payload: ByteArray) -> Unit = { _, _ -> },
+    private val onDeltaChunk: (remotePeerId: String, compressedPayload: ByteArray) -> Unit = { _, _ -> },
+    private val onDeltaEnd: (remotePeerId: String) -> Unit = {},
 ) {
     private data class RtcPeer(
         val remotePeerId: String,
@@ -84,6 +89,9 @@ class WebRtcMeshTransport(
     fun openPeerIds(): List<String> =
         peers.values.filter { it.dc?.state() == DataChannel.State.OPEN }.map { it.remotePeerId }
 
+    fun bufferedAmount(remotePeerId: String): Long =
+        peers[remotePeerId]?.dc?.bufferedAmount() ?: Long.MAX_VALUE
+
     /**
      * Initiates a direct WebRTC DataChannel offer to [remotePeerId] using deterministic tie-breaking
      * (`selfPeerId < remotePeerId`) so two peers never collide with simultaneous offers.
@@ -114,7 +122,7 @@ class WebRtcMeshTransport(
             }
             val dc = peer.pc.createDataChannel(CHANNEL_LABEL, dcInit)
             peer.dc = dc
-            attachDataChannel(remotePeerId, dc)
+            attachDataChannel(remotePeerId, dc, peer)
 
             val sdp = createSessionDescription(peer.pc, isOffer = true) ?: run {
                 closePeer(remotePeerId)
@@ -247,11 +255,69 @@ class WebRtcMeshTransport(
         return runCatching { dc.send(DataChannel.Buffer(buf, true)) }.getOrDefault(false)
     }
 
+    /** Sends a compact binary Bloom filter offer (`0x03`) over an open WebRTC DataChannel. */
+    fun sendBloomOffer(remotePeerId: String, payload: ByteArray): Boolean {
+        if (payload.isEmpty() || payload.size > CatalogBloomFilter.MAX_FILTER_BYTES + 16) return false
+        val dc = peers[remotePeerId]?.dc ?: return false
+        if (dc.state() != DataChannel.State.OPEN) return false
+        if (dc.bufferedAmount() > MAX_BUFFERED_BYTES) return false
+        val buf = ByteBuffer.allocate(1 + payload.size)
+        buf.put(BIN_BLOOM_OFFER)
+        buf.put(payload)
+        buf.flip()
+        return runCatching { dc.send(DataChannel.Buffer(buf, true)) }.getOrDefault(false)
+    }
+
+    /** Sends a Zstd-compressed binary catalog delta chunk (`0x04`) over an open WebRTC DataChannel. */
+    fun sendDeltaChunk(remotePeerId: String, compressedPayload: ByteArray): Boolean {
+        if (compressedPayload.isEmpty() || compressedPayload.size > MeshDeltaCodec.MAX_COMPRESSED_BYTES) return false
+        val dc = peers[remotePeerId]?.dc ?: return false
+        if (dc.state() != DataChannel.State.OPEN) return false
+        if (dc.bufferedAmount() > MAX_BUFFERED_BYTES) return false
+        val buf = ByteBuffer.allocate(1 + compressedPayload.size)
+        buf.put(BIN_DELTA_CHUNK)
+        buf.put(compressedPayload)
+        buf.flip()
+        return runCatching { dc.send(DataChannel.Buffer(buf, true)) }.getOrDefault(false)
+    }
+
+    /** Sends a 20-byte binary catalog digest (`0x05`) over an open WebRTC DataChannel. */
+    fun sendSyncDigest(remotePeerId: String, payload: ByteArray): Boolean {
+        if (payload.size != CatalogDigest.WIRE_BYTES) return false
+        val dc = peers[remotePeerId]?.dc ?: return false
+        if (dc.state() != DataChannel.State.OPEN) return false
+        if (dc.bufferedAmount() > MAX_BUFFERED_BYTES) return false
+        val buf = ByteBuffer.allocate(1 + payload.size)
+        buf.put(BIN_SYNC_DIGEST)
+        buf.put(payload)
+        buf.flip()
+        return runCatching { dc.send(DataChannel.Buffer(buf, true)) }.getOrDefault(false)
+    }
+
+    /** Sends an explicit EOF marker (`0x06`) when a delta stream finishes so the receiver releases its sync lock. */
+    fun sendDeltaEnd(remotePeerId: String): Boolean {
+        val dc = peers[remotePeerId]?.dc ?: return false
+        if (dc.state() != DataChannel.State.OPEN) return false
+        val buf = ByteBuffer.allocate(1)
+        buf.put(BIN_DELTA_END)
+        buf.flip()
+        return runCatching { dc.send(DataChannel.Buffer(buf, true)) }.getOrDefault(false)
+    }
+
     fun closePeer(remotePeerId: String) {
-        val removed = peers.remove(remotePeerId) ?: return
+        closePeerInternal(remotePeerId, expectedPeer = null)
+    }
+
+    private fun closePeerInternal(remotePeerId: String, expectedPeer: RtcPeer?) {
+        val removed = if (expectedPeer != null) {
+            if (peers.remove(remotePeerId, expectedPeer)) expectedPeer else null
+        } else {
+            peers.remove(remotePeerId)
+        } ?: return
         runCatching { removed.dc?.unregisterObserver() }
         runCatching { removed.dc?.close() }
         runCatching { removed.pc.close() }
+        onChannelClosed(remotePeerId)
     }
 
     fun pruneStale() {
@@ -283,6 +349,7 @@ class WebRtcMeshTransport(
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
         }
         var holder: RtcPeer? = null
+        val iceComplete = CompletableDeferred<Unit>()
         val pc = f.createPeerConnection(
             config,
             object : PeerConnection.Observer {
@@ -291,13 +358,13 @@ class WebRtcMeshTransport(
                     if (state == PeerConnection.IceConnectionState.FAILED ||
                         state == PeerConnection.IceConnectionState.CLOSED
                     ) {
-                        closePeer(remotePeerId)
+                        closePeerInternal(remotePeerId, holder)
                     }
                 }
                 override fun onIceConnectionReceivingChange(receiving: Boolean) {}
                 override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {
                     if (state == PeerConnection.IceGatheringState.COMPLETE) {
-                        holder?.iceComplete?.complete(Unit)
+                        iceComplete.complete(Unit)
                     }
                 }
                 override fun onIceCandidate(candidate: IceCandidate?) {}
@@ -307,19 +374,19 @@ class WebRtcMeshTransport(
                 override fun onDataChannel(dc: DataChannel?) {
                     if (dc == null) return
                     holder?.dc = dc
-                    attachDataChannel(remotePeerId, dc)
+                    attachDataChannel(remotePeerId, dc, holder)
                 }
                 override fun onRenegotiationNeeded() {}
                 override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {}
             },
         ) ?: return null
-        val rtcPeer = RtcPeer(remotePeerId, pc)
+        val rtcPeer = RtcPeer(remotePeerId, pc, iceComplete = iceComplete)
         holder = rtcPeer
         peers[remotePeerId] = rtcPeer
         return rtcPeer
     }
 
-    private fun attachDataChannel(remotePeerId: String, dc: DataChannel) {
+    private fun attachDataChannel(remotePeerId: String, dc: DataChannel, expectedPeer: RtcPeer? = null) {
         dc.registerObserver(
             object : DataChannel.Observer {
                 override fun onBufferedAmountChange(previousAmount: Long) {}
@@ -330,7 +397,7 @@ class WebRtcMeshTransport(
                         onChannelOpened(remotePeerId)
                     } else if (st == DataChannel.State.CLOSED) {
                         Log.d(TAG, "WebRTC DataChannel CLOSED with ${remotePeerId.take(8)}")
-                        closePeer(remotePeerId)
+                        closePeerInternal(remotePeerId, expectedPeer)
                     }
                 }
                 override fun onMessage(buffer: DataChannel.Buffer) {
@@ -342,8 +409,36 @@ class WebRtcMeshTransport(
                         onTextFrame(remotePeerId, text)
                         return
                     }
-                    if (bytes.size < 41) return
+                    if (bytes.isEmpty()) return
                     val op = bytes[0]
+                    when (op) {
+                        BIN_SYNC_DIGEST -> {
+                            if (bytes.size > 1) {
+                                val payload = bytes.copyOfRange(1, bytes.size)
+                                scope.launch(Dispatchers.IO) { onSyncDigest(remotePeerId, payload) }
+                            }
+                            return
+                        }
+                        BIN_BLOOM_OFFER -> {
+                            if (bytes.size > 1) {
+                                val payload = bytes.copyOfRange(1, bytes.size)
+                                scope.launch(Dispatchers.IO) { onBloomOffer(remotePeerId, payload) }
+                            }
+                            return
+                        }
+                        BIN_DELTA_CHUNK -> {
+                            if (bytes.size > 1) {
+                                val payload = bytes.copyOfRange(1, bytes.size)
+                                scope.launch(Dispatchers.IO) { onDeltaChunk(remotePeerId, payload) }
+                            }
+                            return
+                        }
+                        BIN_DELTA_END -> {
+                            scope.launch(Dispatchers.IO) { onDeltaEnd(remotePeerId) }
+                            return
+                        }
+                    }
+                    if (bytes.size < 41) return
                     val ih = String(bytes, 1, 40, StandardCharsets.US_ASCII)
                     when (op) {
                         BIN_THUMB_REQ -> onThumbRequest(remotePeerId, ih)
@@ -413,5 +508,9 @@ class WebRtcMeshTransport(
         private const val MAX_BUFFERED_BYTES = 1_048_576L // 1 MB SCTP send buffer cap
         private const val BIN_THUMB_REQ: Byte = 0x01
         private const val BIN_THUMB_RES: Byte = 0x02
+        private const val BIN_BLOOM_OFFER: Byte = 0x03
+        private const val BIN_DELTA_CHUNK: Byte = 0x04
+        private const val BIN_SYNC_DIGEST: Byte = 0x05
+        private const val BIN_DELTA_END: Byte = 0x06
     }
 }
