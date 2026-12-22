@@ -280,11 +280,17 @@ class TorTubeMesh(context: Context) {
     private val trackerRandom = SecureRandom()
     @Volatile private var lastScrapeAtMs: Long = 0L
     @Volatile private var lastTrackerAnnounceAtMs: Long = 0L
+    private sealed class SearchOrigin {
+        data class Udp(val address: InetSocketAddress) : SearchOrigin()
+        data class Rtc(val peerId: String) : SearchOrigin()
+        data class Wss(val relayUrl: String, val fromWssPeerId: String?, val offerId: String?) : SearchOrigin()
+    }
+
     // Active P2P search listeners (reqId -> callback)
     private val searchListeners = ConcurrentHashMap<String, (MeshVideoCard) -> Unit>()
-    // 2-hop search forwarding dedup & return routing (reqId -> (originPeer, seenAtMs))
+    // Multi-hop search forwarding dedup & return routing across WebRTC, UDP, and WSS
     private val seenSearchIds = ConcurrentHashMap<String, Long>()
-    private val searchForwardOrigin = ConcurrentHashMap<String, InetSocketAddress>()
+    private val searchForwardOrigin = ConcurrentHashMap<String, SearchOrigin>()
     private val gossipDiverseCursor = AtomicInteger(0)
     // In-flight progressive HD JXL thumbnail downloads from peers
     private val thumbDownloads = ConcurrentHashMap<String, ThumbDownloadSession>()
@@ -988,7 +994,7 @@ class TorTubeMesh(context: Context) {
                 }.toString()
                 broadcastMeshFrame(payload)
                 gossipTopCards()
-                cardMap[hash]?.takeIf { it.hasThumbnail() }?.let { c ->
+                cardMap[hash]?.let { c ->
                     wssSignaler.broadcastFrame(buildCardJson(c, type = "card").toString())
                 }
             }
@@ -1013,30 +1019,9 @@ class TorTubeMesh(context: Context) {
         }
 
         val existing = cardMap[hash]
-        var previewB64 = if (BuildConfig.PERSONAL) existing?.thumbBase64 else null
-        var hasHd = if (BuildConfig.PERSONAL) relayStore.hasThumb(hash) else false
-        var hdBytes = if (BuildConfig.PERSONAL) {
-            if (hasHd) relayStore.thumbSize(hash) else (existing?.hdThumbBytes ?: 0)
-        } else 0
-
-        if (BuildConfig.PERSONAL && (!hasHd || previewB64 == null)) {
-            val bmp = runCatching {
-                thumbnails.cached(entry)?.firstOrNull()
-                    ?: thumbnails.previews(entry).firstOrNull()
-            }.getOrNull()
-            if (bmp != null) {
-                if (previewB64 == null) {
-                    previewB64 = ProgressiveJxlThumb.encodeInstantPreviewBase64(bmp)
-                }
-                if (!hasHd) {
-                    val jxlBytes = ProgressiveJxlThumb.encodeHighClarityJxl(bmp)
-                    if (jxlBytes != null && relayStore.saveThumb(hash, jxlBytes)) {
-                        hasHd = true
-                        hdBytes = jxlBytes.size
-                    }
-                }
-            }
-        }
+        val previewB64: String? = null
+        val hasHd = false
+        val hdBytes = 0
 
         val parsed = MediaMetadataParser.parse(title)
         // NEVER mark an item as actively watching just for being in History/Library!
@@ -1091,11 +1076,7 @@ class TorTubeMesh(context: Context) {
         return "magnet:?xt=urn:btih:$infoHash&dn=$encodedName$trackers"
     }
 
-    fun hasMissingThumbnails(entries: List<DownloadEntry>): Boolean =
-        entries.any { e ->
-            val h = extractEntryHash(e) ?: return@any false
-            !relayStore.hasThumb(h)
-        }
+    fun hasMissingThumbnails(entries: List<DownloadEntry>): Boolean = false
 
     /**
      * Records real media clarity/codec/audio/subtitle info and peak seed count probed while playing,
@@ -1188,7 +1169,7 @@ class TorTubeMesh(context: Context) {
         enforceRelayBudget()
         emitCards()
         saveCatalogToDisk()
-        if (_sharingEnabled.value && (!BuildConfig.PERSONAL || updated.hasThumbnail())) {
+        if (_sharingEnabled.value) {
             scope.launch(Dispatchers.IO) {
                 broadcastMeshFrame(buildCardJson(updated, type = "card").toString())
             }
@@ -1226,7 +1207,7 @@ class TorTubeMesh(context: Context) {
         cardMap[hash] = updated
         emitCards()
         saveCatalogToDisk()
-        if (_sharingEnabled.value && updated.hasThumbnail()) {
+        if (_sharingEnabled.value) {
             scope.launch(Dispatchers.IO) {
                 broadcastMeshFrame(buildCardJson(updated, type = "card").toString())
             }
@@ -1345,6 +1326,13 @@ class TorTubeMesh(context: Context) {
             .sortedByDescending { it.watchersCount }
 
         val reqId = "${nodeIdHex.take(8)}_${txSeq.getAndIncrement()}"
+        seenSearchIds[reqId] = System.currentTimeMillis()
+        val havePrefixes = localMatches
+            .asSequence()
+            .map { it.infoHash.take(8) }
+            .distinct()
+            .take(MAX_SEARCH_HAVE_PREFIXES)
+            .joinToString(",")
         searchListeners[reqId] = { card ->
             if (!isBlocked(card.infoHash) && (!safeMode || !MediaMetadataParser.isNsfw(card.title))) {
                 onRemoteCard(card)
@@ -1356,13 +1344,149 @@ class TorTubeMesh(context: Context) {
                 put("p", selfPeerId)
                 put("id", reqId)
                 put("q", q)
-                put("ttl", 2)
+                put("ttl", MAX_SEARCH_TTL)
+                if (havePrefixes.isNotEmpty()) put("have", havePrefixes)
             }.toString()
-            broadcastMeshFrame(payload)
+            broadcastSearchFrame(payload)
             delay(8_000)
             searchListeners.remove(reqId)
         }
         return localMatches
+    }
+
+    private fun broadcastSearchFrame(payload: String, excludePeerId: String? = null) {
+        // 1. All open direct WebRTC DataChannels (fastest, zero relay load)
+        for (peerId in rtcTransport.openPeerIds()) {
+            if (excludePeerId != null && peerId.equals(excludePeerId, ignoreCase = true)) continue
+            rtcTransport.sendText(peerId, payload)
+        }
+        // 2. All verified direct UDP peers (LAN / open NAT)
+        verifiedPeers.values
+            .asSequence()
+            .filter { !it.address.isUnresolved && (excludePeerId == null || !it.peerId.equals(excludePeerId, ignoreCase = true)) }
+            .take(MAX_SEARCH_UDP_FANOUT)
+            .forEach { vp -> sendMeshFrame(payload, vp.address) }
+        // 3. WSS signaling relays for peers whose direct WebRTC DataChannel isn't open yet (first hop only)
+        if (excludePeerId == null) {
+            wssSignaler.broadcastFrame(payload)
+        }
+    }
+
+    private fun handleSearchRequest(
+        obj: JsonObject,
+        remotePeerId: String,
+        origin: SearchOrigin,
+    ) {
+        val reqId = obj["id"]?.jsonPrimitive?.content ?: return
+        val q = normalizeSearchText(obj["q"]?.jsonPrimitive?.content?.trim() ?: return)
+        if (q.isEmpty()) return
+        val now = System.currentTimeMillis()
+        if (seenSearchIds.putIfAbsent(reqId, now) != null) return
+
+        val havePrefixes = obj["have"]?.jsonPrimitive?.content
+            ?.split(",")
+            ?.asSequence()
+            ?.map { it.trim().lowercase(Locale.US) }
+            ?.filter { it.length == 8 }
+            ?.toHashSet()
+            ?: HashSet()
+
+        val tokens = q.split(Regex("\\s+")).filter { it.isNotBlank() }
+        val maxResults = if (origin is SearchOrigin.Wss) 8 else 16
+        val matches = cardMap.values
+            .filter { c ->
+                !isBlocked(c.infoHash) &&
+                    (!BuildConfig.PERSONAL || !MediaMetadataParser.isNsfw(c.title)) &&
+                    c.infoHash.take(8) !in havePrefixes &&
+                    tokens.all { it in normalizeSearchText("${c.title} ${c.codec.orEmpty()} ${c.resolution.orEmpty()}") }
+            }
+            .sortedByDescending { (if (it.hasHighResThumb) 10_000L else 0L) + it.watchersCount * 100L + it.holdersCount }
+            .take(maxResults)
+
+        if (matches.isNotEmpty()) {
+            when (origin) {
+                is SearchOrigin.Udp -> {
+                    for (match in matches) {
+                        sendMeshFrame(buildCardJson(match, type = "sres", reqId = reqId).toString(), origin.address)
+                    }
+                }
+                is SearchOrigin.Rtc -> {
+                    scope.launch {
+                        for (match in matches) {
+                            if (!rtcTransport.isPeerOpen(origin.peerId)) break
+                            rtcTransport.sendText(origin.peerId, buildCardJson(match, type = "sres", reqId = reqId).toString())
+                        }
+                    }
+                }
+                is SearchOrigin.Wss -> {
+                    val bundle = buildWssBundleJson(matches.map { buildCardJson(it, type = "sres", reqId = reqId) })
+                    if (origin.fromWssPeerId != null && origin.offerId != null) {
+                        wssSignaler.sendDirectAnswer(origin.relayUrl, origin.fromWssPeerId, origin.offerId, bundle)
+                    }
+                    wssSignaler.broadcastFrame(bundle)
+                }
+            }
+        }
+
+        // Multi-hop P2P search fan-out across ALL open WebRTC & UDP peers (excluding sender)
+        val ttl = (obj["ttl"]?.jsonPrimitive?.intOrNull ?: 1).coerceIn(0, MAX_SEARCH_TTL)
+        if (ttl > 1) {
+            searchForwardOrigin[reqId] = origin
+            val combinedHave = LinkedHashSet<String>(havePrefixes.size + matches.size)
+            combinedHave.addAll(havePrefixes)
+            for (m in matches) {
+                if (combinedHave.size >= MAX_SEARCH_HAVE_PREFIXES) break
+                combinedHave.add(m.infoHash.take(8))
+            }
+            val fwdPayload = buildJsonObject {
+                put("t", "sreq")
+                put("p", selfPeerId)
+                put("id", reqId)
+                put("q", q)
+                put("ttl", ttl - 1)
+                if (combinedHave.isNotEmpty()) {
+                    put("have", combinedHave.take(MAX_SEARCH_HAVE_PREFIXES).joinToString(","))
+                }
+            }.toString()
+            broadcastSearchFrame(fwdPayload, excludePeerId = remotePeerId)
+        }
+    }
+
+    private fun handleSearchResponse(
+        obj: JsonObject,
+        remotePeerId: String,
+        sender: InetSocketAddress,
+    ) {
+        val reqId = obj["id"]?.jsonPrimitive?.content ?: return
+        val card = parseCardJson(obj) ?: return
+        if (isBlocked(card.infoHash) || (BuildConfig.PERSONAL && MediaMetadataParser.isNsfw(card.title))) return
+        recordHolder(card.infoHash, remotePeerId, System.currentTimeMillis())
+        mergeRemoteCard(card, sender)
+        searchListeners[reqId]?.invoke(card)
+        // If this was a multi-hop forwarded search, relay the result back along the origin transport
+        searchForwardOrigin[reqId]?.let { orig ->
+            val cardJson = buildCardJson(card, type = "sres", reqId = reqId)
+            when (orig) {
+                is SearchOrigin.Udp -> {
+                    if (orig.address != sender && !orig.address.isUnresolved) {
+                        sendMeshFrame(cardJson.toString(), orig.address)
+                    }
+                }
+                is SearchOrigin.Rtc -> {
+                    if (!orig.peerId.equals(remotePeerId, ignoreCase = true) && rtcTransport.isPeerOpen(orig.peerId)) {
+                        rtcTransport.sendText(orig.peerId, cardJson.toString())
+                    }
+                }
+                is SearchOrigin.Wss -> {
+                    val bundle = buildWssBundleJson(listOf(cardJson))
+                    if (orig.fromWssPeerId != null && orig.offerId != null) {
+                        wssSignaler.sendDirectAnswer(orig.relayUrl, orig.fromWssPeerId, orig.offerId, bundle)
+                    } else {
+                        wssSignaler.broadcastFrame(bundle)
+                    }
+                }
+            }
+        }
     }
 
     private fun openStableUdpSocket(): DatagramSocket? {
@@ -2015,7 +2139,6 @@ class TorTubeMesh(context: Context) {
                 if (!isPeerCardRateAllowed(remotePeerId)) return
                 val card = parseCardJson(obj) ?: return
                 if (isBlocked(card.infoHash)) return
-                if (BuildConfig.PERSONAL && !card.hasThumbnail()) return
                 if ((BuildConfig.PERSONAL && MediaMetadataParser.isNsfw(card.title)) || !MediaMetadataParser.isLikelyVideo(card.title)) return
                 val hCount = recordHolder(card.infoHash, remotePeerId, System.currentTimeMillis())
                 val advertisedPieces = obj["sp"]?.jsonPrimitive?.content
@@ -2062,23 +2185,8 @@ class TorTubeMesh(context: Context) {
             "bye" -> {
                 removeRemotePeer(remotePeerId)
             }
-            "treq" -> {
-                if (!BuildConfig.PERSONAL || !_sharingEnabled.value) return
-                val ih = obj["ih"]?.jsonPrimitive?.content?.lowercase(Locale.US) ?: return
-                val startIdx = (obj["i"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0)
-                val count = (obj["n"]?.jsonPrimitive?.intOrNull ?: 4).coerceIn(1, 8)
-                scope.launch { serveThumbChunks(ih, startIdx, count, sender) }
-            }
-            "tchk" -> {
-                if (!BuildConfig.PERSONAL) return
-                val ih = obj["ih"]?.jsonPrimitive?.content?.lowercase(Locale.US) ?: return
-                val idx = obj["i"]?.jsonPrimitive?.intOrNull ?: return
-                val tot = obj["tot"]?.jsonPrimitive?.intOrNull ?: return
-                val dataB64 = obj["d"]?.jsonPrimitive?.content ?: return
-                if (tot !in 1..MAX_THUMB_CHUNKS || idx !in 0 until tot) return
-                val chunkBytes = runCatching { Base64.decode(dataB64, Base64.DEFAULT) }.getOrNull() ?: return
-                handleIncomingThumbChunk(ih, idx, tot, chunkBytes, sender)
-            }
+            "treq" -> return
+            "tchk" -> return
             "preq" -> {
                 if (!_sharingEnabled.value) return
                 val ih = obj["ih"]?.jsonPrimitive?.content?.lowercase(Locale.US) ?: return
@@ -2098,57 +2206,10 @@ class TorTubeMesh(context: Context) {
                 handleIncomingPieceChunk(ih, pieceIdx, idx, tot, chunkBytes, sender)
             }
             "sreq" -> {
-                val reqId = obj["id"]?.jsonPrimitive?.content ?: return
-                val q = normalizeSearchText(obj["q"]?.jsonPrimitive?.content?.trim() ?: return)
-                if (q.isEmpty()) return
-                val now = System.currentTimeMillis()
-                if (seenSearchIds.putIfAbsent(reqId, now) != null) return
-                val tokens = q.split(Regex("\\s+")).filter { it.isNotBlank() }
-                // Search ALL sharded catalog magnets (not just ones with local HD thumbs) for maximum global reach
-                val matches = cardMap.values
-                    .filter { c ->
-                        !isBlocked(c.infoHash) &&
-                            (!BuildConfig.PERSONAL || !MediaMetadataParser.isNsfw(c.title)) &&
-                            tokens.all { it in normalizeSearchText(c.title) }
-                    }
-                    .sortedByDescending { (if (it.hasHighResThumb) 10_000L else 0L) + it.watchersCount * 100L + it.holdersCount }
-                    .take(12)
-                for (match in matches) {
-                    val reply = buildCardJson(match, type = "sres", reqId = reqId).toString()
-                    sendMeshFrame(reply, sender)
-                }
-                // 2-hop P2P search fan-out: forward to up to 6 other live peers so search spans tens of thousands of sharded videos
-                val ttl = (obj["ttl"]?.jsonPrimitive?.intOrNull ?: 1).coerceIn(0, 3)
-                if (ttl > 1 && !sender.isUnresolved) {
-                    searchForwardOrigin[reqId] = sender
-                    val fwdPayload = buildJsonObject {
-                        put("t", "sreq")
-                        put("p", selfPeerId)
-                        put("id", reqId)
-                        put("q", q)
-                        put("ttl", ttl - 1)
-                    }.toString()
-                    verifiedPeers.values
-                        .filter { !it.peerId.equals(remotePeerId, ignoreCase = true) && !it.address.isUnresolved }
-                        .take(6)
-                        .forEach { vp -> sendMeshFrame(fwdPayload, vp.address) }
-                }
+                handleSearchRequest(obj, remotePeerId, SearchOrigin.Udp(sender))
             }
             "sres" -> {
-                val reqId = obj["id"]?.jsonPrimitive?.content ?: return
-                val card = parseCardJson(obj) ?: return
-                if (isBlocked(card.infoHash) || (BuildConfig.PERSONAL && MediaMetadataParser.isNsfw(card.title))) return
-                recordHolder(card.infoHash, remotePeerId, System.currentTimeMillis())
-                if (!BuildConfig.PERSONAL || card.hasThumbnail()) {
-                    mergeRemoteCard(card, sender)
-                }
-                searchListeners[reqId]?.invoke(card)
-                // If this was a 2-hop forwarded search, relay the result back to the original requester
-                searchForwardOrigin[reqId]?.let { orig ->
-                    if (orig != sender && !orig.isUnresolved) {
-                        sendMeshFrame(buildCardJson(card, type = "sres", reqId = reqId).toString(), orig)
-                    }
-                }
+                handleSearchResponse(obj, remotePeerId, sender)
             }
         }
         updateStatus()
@@ -2392,7 +2453,7 @@ class TorTubeMesh(context: Context) {
         emitCards()
         saveCatalogToDisk()
         updateStatus()
-        if (_sharingEnabled.value && !presencePaused && updated != null && updated.hasThumbnail()) {
+        if (_sharingEnabled.value && !presencePaused && updated != null) {
             scope.launch {
                 val frame = buildCardJson(updated, type = "card").toString()
                 broadcastMeshFrame(frame)
@@ -2475,7 +2536,7 @@ class TorTubeMesh(context: Context) {
      */
     private fun pickDiverseGossipCards(limit: Int): List<MeshVideoCard> {
         val eligible = cardMap.values
-            .filter { (!BuildConfig.PERSONAL || (it.hasThumbnail() && !MediaMetadataParser.isNsfw(it.title))) && !isBlocked(it.infoHash) }
+            .filter { (!BuildConfig.PERSONAL || !MediaMetadataParser.isNsfw(it.title)) && !isBlocked(it.infoHash) }
         if (eligible.size <= limit) return eligible
         val hotCount = (limit / 2).coerceAtLeast(2)
         val ranked = eligible.sortedByDescending {
@@ -2587,7 +2648,7 @@ class TorTubeMesh(context: Context) {
      */
     private fun pickWssRotatingCards(limit: Int): List<MeshVideoCard> {
         val eligible = cardMap.values
-            .filter { (!BuildConfig.PERSONAL || (it.hasThumbnail() && !MediaMetadataParser.isNsfw(it.title))) && !isBlocked(it.infoHash) }
+            .filter { (!BuildConfig.PERSONAL || !MediaMetadataParser.isNsfw(it.title)) && !isBlocked(it.infoHash) }
             .sortedByDescending { it.watchersCount * 10_000L + it.holdersCount * 2_000L + (it.updatedAtMs / 60_000L) }
         if (eligible.size <= limit) return eligible
         val picked = LinkedHashMap<String, MeshVideoCard>(limit)
@@ -2648,24 +2709,10 @@ class TorTubeMesh(context: Context) {
                 }
             }
             "sreq" -> {
-                val reqId = obj["id"]?.jsonPrimitive?.content ?: return
-                val q = normalizeSearchText(obj["q"]?.jsonPrimitive?.content?.trim() ?: return)
-                if (q.isEmpty()) return
-                val tokens = q.split(Regex("\\s+")).filter { it.isNotBlank() }
-                val matches = cardMap.values
-                    .filter { c ->
-                        !isBlocked(c.infoHash) &&
-                            (!BuildConfig.PERSONAL || !MediaMetadataParser.isNsfw(c.title)) &&
-                            tokens.all { it in normalizeSearchText(c.title) }
-                    }
-                    .sortedByDescending { (if (it.hasHighResThumb) 10_000L else 0L) + it.watchersCount * 100L + it.holdersCount }
-                    .take(12)
-                scope.launch {
-                    for (card in matches) {
-                        if (!rtcTransport.isPeerOpen(remotePeerId)) break
-                        rtcTransport.sendText(remotePeerId, buildCardJson(card, type = "sres", reqId = reqId).toString())
-                    }
-                }
+                handleSearchRequest(obj, remotePeerId, SearchOrigin.Rtc(remotePeerId))
+            }
+            "sres" -> {
+                handleSearchResponse(obj, remotePeerId, syntheticAddr)
             }
             "bundle" -> {
                 val items = runCatching { obj["items"]?.jsonArray }.getOrNull() ?: return
@@ -2806,7 +2853,6 @@ class TorTubeMesh(context: Context) {
                 if (!isPeerCardRateAllowed(remotePeerId)) return
                 val card = parseCardJson(obj) ?: return
                 if (isBlocked(card.infoHash)) return
-                if (BuildConfig.PERSONAL && !card.hasThumbnail()) return
                 if ((BuildConfig.PERSONAL && MediaMetadataParser.isNsfw(card.title)) || !MediaMetadataParser.isLikelyVideo(card.title)) return
                 val hCount = recordHolder(card.infoHash, remotePeerId, System.currentTimeMillis())
                 mergeRemoteCard(card.copy(holdersCount = maxOf(card.holdersCount, hCount)), syntheticAddr)
@@ -2837,36 +2883,10 @@ class TorTubeMesh(context: Context) {
                 removeRemotePeer(remotePeerId)
             }
             "sreq" -> {
-                val reqId = obj["id"]?.jsonPrimitive?.content ?: return
-                val q = normalizeSearchText(obj["q"]?.jsonPrimitive?.content?.trim() ?: return)
-                if (q.isEmpty()) return
-                val tokens = q.split(Regex("\\s+")).filter { it.isNotBlank() }
-                // Search all 10,000+ sharded catalog magnets (prioritizing cards with local HD thumbs)
-                val matches = cardMap.values
-                    .filter { c ->
-                        !isBlocked(c.infoHash) &&
-                            (!BuildConfig.PERSONAL || !MediaMetadataParser.isNsfw(c.title)) &&
-                            tokens.all { it in normalizeSearchText(c.title) }
-                    }
-                    .sortedByDescending { (if (it.hasHighResThumb) 10_000L else 0L) + it.watchersCount * 100L + it.holdersCount }
-                    .take(6)
-                if (matches.isNotEmpty()) {
-                    val bundle = buildWssBundleJson(matches.map { buildCardJson(it, type = "sres", reqId = reqId) })
-                    if (fromWssPeerId != null && offerId != null) {
-                        wssSignaler.sendDirectAnswer(relayUrl, fromWssPeerId, offerId, bundle)
-                    }
-                    wssSignaler.broadcastFrame(bundle)
-                }
+                handleSearchRequest(obj, remotePeerId, SearchOrigin.Wss(relayUrl, fromWssPeerId, offerId))
             }
             "sres" -> {
-                val reqId = obj["id"]?.jsonPrimitive?.content ?: return
-                val card = parseCardJson(obj) ?: return
-                if (isBlocked(card.infoHash) || (BuildConfig.PERSONAL && MediaMetadataParser.isNsfw(card.title))) return
-                recordHolder(card.infoHash, remotePeerId, System.currentTimeMillis())
-                if (!BuildConfig.PERSONAL || card.hasThumbnail()) {
-                    mergeRemoteCard(card, syntheticAddr)
-                }
-                searchListeners[reqId]?.invoke(card)
+                handleSearchResponse(obj, remotePeerId, syntheticAddr)
             }
             "jtreq" -> {
                 if (!BuildConfig.PERSONAL || !_sharingEnabled.value) return
@@ -3037,17 +3057,9 @@ class TorTubeMesh(context: Context) {
                 cardsChanged = true
             }
         }
-        if (BuildConfig.PERSONAL && cardMap.size > MAX_CATALOG_CARDS) {
-            val drop = cardMap.values
-                .sortedBy { it.updatedAtMs + (it.watchersCount * 3L + it.holdersCount) * 3_600_000L }
-                .take(cardMap.size - MAX_CATALOG_CARDS)
-            for (c in drop) cardMap.remove(c.infoHash)
+        if (enforceRelayBudget()) {
+            saveCatalogToDisk()
             cardsChanged = true
-        } else if (!BuildConfig.PERSONAL) {
-            if (enforceRelayBudget()) {
-                saveCatalogToDisk()
-                cardsChanged = true
-            }
         }
         if (cardsChanged) emitCards()
         if (verifiedPeers.size != peersBefore || cardsChanged) updateStatus()
@@ -3136,11 +3148,6 @@ class TorTubeMesh(context: Context) {
             put("ts", card.updatedAtMs)
             // Only persist isLocal to local disk; never leak local ownership onto remote peers
             if (forDisk && card.isLocal) put("loc", 1)
-            if (BuildConfig.PERSONAL) {
-                val hdSize = if (relayStore.hasThumb(card.infoHash)) relayStore.thumbSize(card.infoHash) else card.hdThumbBytes
-                if (hdSize > 0) put("jxl", hdSize)
-                card.thumbBase64?.takeIf { it.length <= 6_400 }?.let { put("th", it) }
-            }
             val pinned = relayStore.pinnedPieceIndices(card.infoHash)
             if (pinned.isNotEmpty()) put("sp", pinned.take(8).joinToString(","))
         }
@@ -3151,10 +3158,6 @@ class TorTubeMesh(context: Context) {
         val magnet = obj["mg"]?.jsonPrimitive?.content?.takeIf { it.startsWith("magnet:", ignoreCase = true) } ?: return null
         val sizeBytes = obj["sz"]?.jsonPrimitive?.longOrNull ?: 0L
         val parsed = MediaMetadataParser.parse(title)
-        val hasHd = if (BuildConfig.PERSONAL) relayStore.hasThumb(ih) else false
-        val hdBytes = if (BuildConfig.PERSONAL) {
-            (obj["jxl"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(if (hasHd) relayStore.thumbSize(ih) else 0)
-        } else 0
         return MeshVideoCard(
             infoHash = ih,
             title = title,
@@ -3173,9 +3176,9 @@ class TorTubeMesh(context: Context) {
                 ?.take(6)
                 .orEmpty(),
             hasSubtitles = obj["sb"]?.jsonPrimitive?.intOrNull == 1,
-            thumbBase64 = if (BuildConfig.PERSONAL) obj["th"]?.jsonPrimitive?.content?.takeIf { it.length <= 6_400 } else null,
-            hasHighResThumb = hasHd,
-            hdThumbBytes = hdBytes,
+            thumbBase64 = null,
+            hasHighResThumb = false,
+            hdThumbBytes = 0,
             seedersCount = (obj["se"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0),
             watchersCount = (obj["w"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0),
             holdersCount = (obj["h"]?.jsonPrimitive?.intOrNull ?: 1).coerceAtLeast(1),
@@ -3185,33 +3188,29 @@ class TorTubeMesh(context: Context) {
     }
 
     private fun loadCatalogFromDisk() {
-        val file = relayStore.catalogFile
-        if (!file.exists()) return
         runCatching {
-            file.forEachLine { line ->
-                val obj = runCatching { json.parseToJsonElement(line).jsonObject }.getOrNull() ?: return@forEachLine
-                val card = parseCardJson(obj, fromDisk = true) ?: return@forEachLine
+            var loadedAny = false
+            relayStore.readCatalogLines { line ->
+                val obj = runCatching { json.parseToJsonElement(line).jsonObject }.getOrNull() ?: return@readCatalogLines
+                val card = parseCardJson(obj, fromDisk = true) ?: return@readCatalogLines
                 // Cached cards from disk start with 0 live watchers and only local holder (1 if held locally)
                 val initialHolders = if (card.isLocal || relayStore.hasThumb(card.infoHash)) 1 else 0
                 cardMap[card.infoHash] = card.copy(watchersCount = 0, holdersCount = initialHolders)
+                loadedAny = true
             }
-            emitCards()
-            updateStatus()
+            if (loadedAny) {
+                emitCards()
+                updateStatus()
+            }
         }
     }
 
     private fun saveCatalogToDisk() {
         runCatching {
             val sorted = cardMap.values.sortedByDescending { it.updatedAtMs }
-            val toWrite = if (BuildConfig.PERSONAL) sorted.take(MAX_CATALOG_CARDS) else sorted
-            val lines = toWrite
-                .joinToString("\n") { buildCardJson(it, type = "card", forDisk = true).toString() }
-            val tmp = java.io.File(relayStore.rootDir, "catalog.jsonl.tmp")
-            tmp.writeText(lines)
-            if (!tmp.renameTo(relayStore.catalogFile)) {
-                tmp.copyTo(relayStore.catalogFile, overwrite = true)
-                tmp.delete()
-            }
+            relayStore.writeCatalogLines(
+                sorted.asSequence().map { buildCardJson(it, type = "card", forDisk = true).toString() },
+            )
         }
     }
 
@@ -3297,6 +3296,9 @@ class TorTubeMesh(context: Context) {
         private const val DHT_NODE_TTL_MS = 20 * 60 * 1000L
         private const val MAX_DHT_NODES = 128
         private const val MAX_CATALOG_CARDS = 10_000
+        private const val MAX_SEARCH_TTL = 3
+        private const val MAX_SEARCH_HAVE_PREFIXES = 64
+        private const val MAX_SEARCH_UDP_FANOUT = 48
         private const val MAX_CARDS_PER_PEER_PER_MIN = 300
         private const val SCRAPE_INTERVAL_MS = 5 * 60 * 1000L
         private const val TRACKER_ANNOUNCE_INTERVAL_MS = 2 * 60 * 1000L

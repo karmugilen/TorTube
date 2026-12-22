@@ -4,8 +4,19 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.util.LruCache
+import com.github.luben.zstd.ZstdInputStream
+import com.github.luben.zstd.ZstdOutputStream
 import kar.tortube.BuildConfig
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.BufferedReader
+import java.io.BufferedWriter
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.nio.charset.StandardCharsets
 
 /**
  * Persistent P2P Relay Storage (default 100 MB) that turns every TorTube device into a strong
@@ -20,8 +31,10 @@ class MeshRelayStore(
     val thumbsDir: File = File(rootDir, "thumbs").apply { mkdirs() }
     val piecesDir: File = File(rootDir, "pieces").apply { mkdirs() }
     val engineStartupRoot: File = File(File(context.filesDir, "webtorrent-rust"), ".startup")
+    val compressedCatalogFile: File = File(rootDir, "catalog.jsonl.zst")
     val catalogFile: File = File(rootDir, "catalog.jsonl")
     private val legacyCatalogFile: File = File(context.filesDir, "tortube_mesh_catalog.jsonl")
+    private val catalogWriteLock = Any()
 
     // In-memory LRU of decoded HD JXL Bitmaps (up to 24 MB) for silky-smooth scrolling
     private val bitmapCache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
@@ -33,18 +46,88 @@ class MeshRelayStore(
         if (prefs.getInt(KEY_STORE_SCHEMA_VERSION, 1) < CURRENT_STORE_SCHEMA_VERSION) {
             purgeAll()
             prefs.edit().putInt(KEY_STORE_SCHEMA_VERSION, CURRENT_STORE_SCHEMA_VERSION).apply()
-        } else if (!BuildConfig.PERSONAL) {
-            // Public build is strictly text-only: never retain any thumbnails on disk
+        } else {
+            // Mesh is strictly text-only in both public and personal builds: never retain mesh thumbnails on disk
             thumbsDir.listFiles()?.forEach { runCatching { it.delete() } }
         }
     }
 
     fun purgeAll() {
         bitmapCache.evictAll()
+        runCatching { compressedCatalogFile.delete() }
         runCatching { catalogFile.delete() }
         runCatching { legacyCatalogFile.delete() }
         thumbsDir.listFiles()?.forEach { runCatching { it.delete() } }
         piecesDir.listFiles()?.forEach { runCatching { it.deleteRecursively() } }
+    }
+
+    /**
+     * Reads catalog JSONL lines from zstd-compressed `catalog.jsonl.zst` when present,
+     * transparently falling back to legacy uncompressed `catalog.jsonl` for migration.
+     */
+    fun readCatalogLines(onLine: (String) -> Unit) {
+        if (compressedCatalogFile.exists() && compressedCatalogFile.length() > 0L) {
+            val ok = runCatching {
+                BufferedReader(
+                    InputStreamReader(
+                        ZstdInputStream(BufferedInputStream(FileInputStream(compressedCatalogFile), 64 * 1024)),
+                        StandardCharsets.UTF_8,
+                    ),
+                ).use { reader ->
+                    var line = reader.readLine()
+                    while (line != null) {
+                        if (line.isNotBlank()) onLine(line)
+                        line = reader.readLine()
+                    }
+                }
+            }.isSuccess
+            if (ok) return
+        }
+        if (catalogFile.exists() && catalogFile.length() > 0L) {
+            runCatching {
+                catalogFile.forEachLine(StandardCharsets.UTF_8) { line ->
+                    if (line.isNotBlank()) onLine(line)
+                }
+            }
+        }
+    }
+
+    /**
+     * Atomically writes catalog JSONL lines compressed with zstd (`catalog.jsonl.zst`, level 3),
+     * cutting disk usage ~5x-8x so 100 MB holds 500k+ magnet entries.
+     */
+    fun writeCatalogLines(lines: Sequence<String>) {
+        synchronized(catalogWriteLock) {
+            val tmp = File(rootDir, "catalog.jsonl.zst.tmp")
+            val compressedOk = runCatching {
+                BufferedWriter(
+                    OutputStreamWriter(
+                        ZstdOutputStream(BufferedOutputStream(FileOutputStream(tmp), 64 * 1024), 3),
+                        StandardCharsets.UTF_8,
+                    ),
+                ).use { writer ->
+                    for (line in lines) {
+                        writer.write(line)
+                        writer.newLine()
+                    }
+                }
+                if (!tmp.renameTo(compressedCatalogFile)) {
+                    tmp.copyTo(compressedCatalogFile, overwrite = true)
+                    tmp.delete()
+                }
+                // Remove legacy plain JSONL once zstd file is safely on disk
+                if (catalogFile.exists()) runCatching { catalogFile.delete() }
+            }.isSuccess
+            if (!compressedOk) {
+                runCatching { tmp.delete() }
+            }
+        }
+    }
+
+    fun catalogBytesOnDisk(): Long {
+        val zstBytes = if (compressedCatalogFile.exists()) compressedCatalogFile.length() else 0L
+        val plainBytes = if (catalogFile.exists()) catalogFile.length() else 0L
+        return zstBytes + plainBytes
     }
 
     fun budgetMb(): Int = prefs.getInt(KEY_BUDGET_MB, DEFAULT_BUDGET_MB).coerceIn(MIN_BUDGET_MB, MAX_BUDGET_MB)
@@ -57,58 +140,20 @@ class MeshRelayStore(
 
     fun thumbFile(infoHash: String): File = File(thumbsDir, "${sanitize(infoHash)}.jxl")
 
-    fun hasThumb(infoHash: String): Boolean {
-        if (!BuildConfig.PERSONAL) return false
-        val f = thumbFile(infoHash)
-        return f.exists() && f.length() > 0L
-    }
+    fun hasThumb(infoHash: String): Boolean = false
 
-    fun thumbSize(infoHash: String): Int {
-        if (!BuildConfig.PERSONAL) return 0
-        val f = thumbFile(infoHash)
-        return if (f.exists()) f.length().toInt() else 0
-    }
+    fun thumbSize(infoHash: String): Int = 0
 
-    fun readThumbBytes(infoHash: String): ByteArray? {
-        if (!BuildConfig.PERSONAL) return null
-        val f = thumbFile(infoHash)
-        if (!f.exists() || f.length() <= 0L) return null
-        return runCatching { f.readBytes() }.getOrNull()
-    }
+    fun readThumbBytes(infoHash: String): ByteArray? = null
 
-    fun getCachedBitmap(infoHash: String): Bitmap? =
-        if (!BuildConfig.PERSONAL) null else bitmapCache.get(infoHash)
+    fun getCachedBitmap(infoHash: String): Bitmap? = null
 
-    fun loadBitmap(infoHash: String): Bitmap? {
-        if (!BuildConfig.PERSONAL) return null
-        bitmapCache.get(infoHash)?.let { if (!it.isRecycled) return it }
-        val bmp = ProgressiveJxlThumb.decodeFile(thumbFile(infoHash)) ?: return null
-        bitmapCache.put(infoHash, bmp)
-        return bmp
-    }
+    fun loadBitmap(infoHash: String): Bitmap? = null
 
-    fun saveThumb(infoHash: String, bytes: ByteArray): Boolean {
-        if (!BuildConfig.PERSONAL) return false
-        if (bytes.isEmpty() || bytes.size > ProgressiveJxlThumb.MAX_HD_BYTES) return false
-        if (!ProgressiveJxlThumb.isValidJxl(bytes)) return false
-        val target = thumbFile(infoHash)
-        val tmp = File(thumbsDir, "${sanitize(infoHash)}.jxl.tmp")
-        return runCatching {
-            tmp.writeBytes(bytes)
-            if (target.exists()) target.delete()
-            val ok = tmp.renameTo(target)
-            if (!ok) {
-                tmp.copyTo(target, overwrite = true)
-                tmp.delete()
-            }
-            // Invalidate stale bitmap cache entry so fresh HD version loads immediately
-            bitmapCache.remove(infoHash)
-            true
-        }.getOrDefault(false)
-    }
+    fun saveThumb(infoHash: String, bytes: ByteArray): Boolean = false
 
     fun usedBytes(): Long {
-        val catBytes = if (catalogFile.exists()) catalogFile.length() else 0L
+        val catBytes = catalogBytesOnDisk()
         val thumbBytes = thumbsDir.listFiles()?.sumOf { it.length() } ?: 0L
         val pieceBytes = piecesDir.listFiles()?.sumOf { dir ->
             if (dir.isDirectory) dir.listFiles()?.sumOf { it.length() } ?: 0L else dir.length()
@@ -351,18 +396,18 @@ class MeshRelayStore(
             }
         }
 
-        // 3. Evict oldest cards from catalog when disk is still over budget (supports unlimited text-only catalog up to 100 MB)
+        // 3. Evict coldest cards from catalog when disk is still over budget (XOR shard-diverse in both public & personal)
         if (current > limit && cards.size > 1) {
             val catalogTarget = (limit * 0.95).toLong()
             val bytesToFree = (current - catalogTarget).coerceAtLeast(1L)
-            val catalogBytes = catalogFile.length().coerceAtLeast(1L)
-            val avgCardBytes = (catalogBytes / cards.size.coerceAtLeast(1)).coerceAtLeast(256L)
+            val catalogBytes = catalogBytesOnDisk().coerceAtLeast(1L)
+            val avgCardBytes = (catalogBytes / cards.size.coerceAtLeast(1)).coerceAtLeast(48L)
             val dropCount = ((bytesToFree + avgCardBytes - 1L) / avgCardBytes)
                 .toInt()
                 .coerceIn(1, (cards.size - 1).coerceAtLeast(1))
             val oldestCards = cards.values
                 .filter { it.infoHash !in evictedCardHashes }
-                .sortedBy { if (BuildConfig.PERSONAL) scoreHash(it.infoHash) else it.updatedAtMs }
+                .sortedBy { scoreHash(it.infoHash) }
                 .take(dropCount)
             for (card in oldestCards) {
                 evictedCardHashes.add(card.infoHash)

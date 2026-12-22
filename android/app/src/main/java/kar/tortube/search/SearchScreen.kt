@@ -66,6 +66,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.graphics.drawable.toBitmap
 import kar.tortube.CompactDensity
 import kar.tortube.DownloadEntry
 import kar.tortube.mesh.MeshVideoCard
@@ -116,6 +117,14 @@ fun SearchScreen(
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     val colors = MaterialTheme.colorScheme
+    val appLogoBitmap = remember(context) {
+        runCatching {
+            context.packageManager
+                .getApplicationIcon(context.applicationInfo)
+                .toBitmap(96, 96)
+                .asImageBitmap()
+        }.getOrNull()
+    }
 
     val safeMode by engine.safeMode.collectAsState()
     val enabledIds by engine.enabledIds.collectAsState()
@@ -368,6 +377,17 @@ fun SearchScreen(
                         .statusBarsPadding()
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                 ) {
+                    if (appLogoBitmap != null) {
+                        Image(
+                            bitmap = appLogoBitmap,
+                            contentDescription = "TorTube",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(RoundedCornerShape(8.dp)),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                    }
                     Text(
                         text = "TorTube",
                         style = MaterialTheme.typography.titleLarge,
@@ -479,6 +499,18 @@ fun SearchScreen(
                                 )
                             }
                             Spacer(Modifier.width(4.dp))
+                        }
+
+                        if (appLogoBitmap != null) {
+                            Image(
+                                bitmap = appLogoBitmap,
+                                contentDescription = "TorTube",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(RoundedCornerShape(8.dp)),
+                            )
+                            Spacer(Modifier.width(8.dp))
                         }
 
                         Surface(
@@ -1076,21 +1108,44 @@ fun SearchScreen(
                                 )
                                 Spacer(Modifier.height(12.dp))
                                 Text(
-                                    "No video results for \"$activeQuery\"",
+                                    if (!kar.tortube.BuildConfig.PERSONAL || totalProviderCount == 0) {
+                                        "No results for \"$activeQuery\" yet"
+                                    } else {
+                                        "No video results for \"$activeQuery\""
+                                    },
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.SemiBold,
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                                 )
                                 Spacer(Modifier.height(6.dp))
-                                Text(
-                                    "Try another query, clear filters, or check providers ($enabledProviderCount/$totalProviderCount active).",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = colors.onSurfaceVariant,
-                                )
-                                Spacer(Modifier.height(14.dp))
-                                FilledTonalButton(onClick = { showProvidersSheet = true }) {
-                                    Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Manage providers & DNS")
+                                if (!kar.tortube.BuildConfig.PERSONAL || totalProviderCount == 0) {
+                                    Text(
+                                        "Add a magnet link or .torrent file and it will be added to the TorTube mesh so the next person searching can find it.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.onSurfaceVariant,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                    )
+                                    if (onOpenAddSheet != null) {
+                                        Spacer(Modifier.height(14.dp))
+                                        FilledTonalButton(onClick = onOpenAddSheet) {
+                                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Add magnet / .torrent")
+                                        }
+                                    }
+                                } else {
+                                    Text(
+                                        "Try another query, clear filters, or check providers ($enabledProviderCount/$totalProviderCount active).",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.onSurfaceVariant,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                    )
+                                    Spacer(Modifier.height(14.dp))
+                                    FilledTonalButton(onClick = { showProvidersSheet = true }) {
+                                        Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Manage providers & DNS")
+                                    }
                                 }
                             }
                         }

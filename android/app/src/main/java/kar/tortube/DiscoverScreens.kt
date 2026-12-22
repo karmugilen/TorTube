@@ -112,8 +112,7 @@ fun HomeFeedScreen(
 
     val homeCards = remember(meshCards, safeMode, taste, sessionSeed) {
         val filtered = meshCards.filter { card ->
-            card.hasThumbnail() &&
-                (!safeMode || !MediaMetadataParser.isNsfw(card.title)) &&
+            (!safeMode || !MediaMetadataParser.isNsfw(card.title)) &&
                 MediaMetadataParser.isLikelyVideo(card.title)
         }
         FeedRanker.rankMeshForHome(filtered, taste, sessionSeed)
@@ -480,8 +479,7 @@ fun TrendingFeedScreen(
 
     val trendingCards = remember(meshCards, safeMode) {
         val filtered = meshCards.filter { card ->
-            card.hasThumbnail() &&
-                (!safeMode || !MediaMetadataParser.isNsfw(card.title)) &&
+            (!safeMode || !MediaMetadataParser.isNsfw(card.title)) &&
                 MediaMetadataParser.isLikelyVideo(card.title)
         }
         FeedRanker.rankMeshForTrending(filtered)
@@ -1002,45 +1000,9 @@ private fun MeshYouTubeCard(
     onClick: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    // Stage 1: Instant preview bitmap decoded OFF the Main thread & cached in RAM
-    val previewThumb by produceState(
-        initialValue = mesh.cachedPreviewThumb(card.infoHash),
-        card.infoHash,
-        card.thumbBase64,
-    ) {
-        if (value == null && card.thumbBase64 != null) {
-            value = mesh.loadPreviewThumb(card)
-        }
-    }
-    // Live progressive JXL intermediate passes (DC -> AC) decoded as P2P chunks stream in
-    val progressiveTick by mesh.progressiveTick.collectAsState()
-    val progressiveThumb = remember(card.infoHash, progressiveTick) {
-        mesh.cachedProgressiveThumb(card.infoHash)
-    }
-    val thumbProgress = remember(card.infoHash, progressiveTick) {
-        mesh.thumbDownloadProgress(card.infoHash)
-    }
-    // Stage 2: Full-clarity 720x405 JPEG XL thumbnail strictly from our 100 MB P2P relay store
-    val hdThumb by produceState(
-        initialValue = mesh.cachedHighResThumb(card.infoHash),
-        card.infoHash,
-        card.hasHighResThumb,
-    ) {
-        if (card.hasHighResThumb) {
-            value = mesh.loadHighResThumb(card.infoHash)
-        } else if (card.hdThumbBytes > 0) {
-            mesh.requestHighResThumb(card.infoHash)
-        }
-    }
-    val hdAlpha by animateFloatAsState(
-        targetValue = if (hdThumb != null) 1f else 0f,
-        animationSpec = tween(durationMillis = 220),
-        label = "jxl_hd_fade",
-    )
     val parsedMeta = remember(card.title) { MediaMetadataParser.parse(card.title) }
     val audioSubTags = remember(parsedMeta, card.audioLanguages, card.hasSubtitles) {
         buildList {
-            // Real audio track languages from the video file take priority, complemented by title-parsed languages
             val langs = (card.audioLanguages + parsedMeta.languages).distinct().take(3)
             if (parsedMeta.isDualAudio || langs.size >= 2 && card.audioLanguages.size >= 2) {
                 if (langs.isEmpty()) add("DUAL AUDIO")
@@ -1060,214 +1022,83 @@ private fun MeshYouTubeCard(
     }
     val displaySeeds = card.seedersCount.coerceAtLeast(card.holdersCount)
     val seedColor = seedHealthColor(displaySeeds)
-    val avatarIcon = when {
-        card.category.equals("Series", ignoreCase = true) -> Icons.Default.Tv
-        else -> Icons.Default.Movie
-    }
+    val showLiveBadge = BuildConfig.SHOW_PEER_COUNT && card.watchersCount > 0
+    val showPeerBadge = BuildConfig.SHOW_PEER_COUNT && card.holdersCount > 0
 
     Surface(
         onClick = onClick,
-        color = colors.background,
-        shape = if (isGrid) RoundedCornerShape(12.dp) else RoundedCornerShape(0.dp),
+        color = colors.surfaceVariant.copy(alpha = 0.35f),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(0.5.dp, colors.outlineVariant.copy(alpha = 0.45f)),
         modifier = Modifier
             .fillMaxWidth()
-            .tvFocusRing(shape = if (isGrid) RoundedCornerShape(12.dp) else RoundedCornerShape(0.dp)),
+            .padding(horizontal = if (isGrid) 0.dp else 12.dp, vertical = if (isGrid) 0.dp else 4.dp)
+            .tvFocusRing(shape = RoundedCornerShape(14.dp)),
     ) {
         Column {
-            // 16:9 thumbnail (edge-to-edge on phone, rounded on tablet/TV grid)
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .aspectRatio(16f / 9f)
-                    .then(if (isGrid) Modifier.clip(RoundedCornerShape(12.dp)) else Modifier)
-                    .background(colors.surfaceVariant),
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
             ) {
-                val hdBmp = hdThumb
-                val progBmp = progressiveThumb
-                val previewBmp = previewThumb
-                if (previewBmp != null) {
-                    Image(
-                        bitmap = previewBmp.asImageBitmap(),
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .then(if (hdBmp == null && progBmp == null && card.hdThumbBytes > 0) Modifier.blur(3.dp) else Modifier),
-                    )
-                }
-                if (progBmp != null && hdBmp == null) {
-                    Image(
-                        bitmap = progBmp.asImageBitmap(),
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
-                if (hdBmp != null) {
-                    Image(
-                        bitmap = hdBmp.asImageBitmap(),
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .alpha(hdAlpha),
-                    )
-                }
-                if (previewBmp == null && progBmp == null && hdBmp == null) {
-                    val shimmerTransition = rememberInfiniteTransition(label = "yt_shimmer")
-                    val shimmerX by shimmerTransition.animateFloat(
-                        initialValue = -300f,
-                        targetValue = 900f,
-                        animationSpec = infiniteRepeatable(
-                            animation = tween(durationMillis = 1200, easing = LinearEasing),
-                            repeatMode = RepeatMode.Restart,
-                        ),
-                        label = "shimmer_x",
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(
-                                Brush.linearGradient(
-                                    colors = listOf(
-                                        colors.surfaceVariant.copy(alpha = 0.65f),
-                                        colors.onSurface.copy(alpha = 0.14f),
-                                        colors.surfaceVariant.copy(alpha = 0.65f),
-                                    ),
-                                    start = androidx.compose.ui.geometry.Offset(shimmerX, 0f),
-                                    end = androidx.compose.ui.geometry.Offset(shimmerX + 320f, 180f),
-                                ),
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            Icons.Default.PlayArrow,
-                            contentDescription = null,
-                            tint = colors.onSurfaceVariant.copy(alpha = 0.5f),
-                            modifier = Modifier.size(44.dp),
-                        )
-                    }
-                }
-                // Top-left: Rank + (personal build only) LIVE indicator + mesh peer badge
-                val showLiveBadge = BuildConfig.SHOW_PEER_COUNT && card.watchersCount > 0
-                val showPeerBadge = BuildConfig.SHOW_PEER_COUNT && card.holdersCount > 0
-                if (rank != null || showLiveBadge || showPeerBadge) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(10.dp),
-                    ) {
-                        if (rank != null) {
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = Color.Black.copy(alpha = 0.80f),
-                            ) {
-                                Text(
-                                    text = "#$rank",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    color = if (rank <= 3) Color(0xFFFFCA28) else Color.White,
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                                )
-                            }
-                        }
-                        if (showLiveBadge) {
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = Color(0xFFD32F2F).copy(alpha = 0.92f),
-                            ) {
-                                Text(
-                                    text = "● ${card.watchersCount} live",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White,
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                                )
-                            }
-                        }
-                        if (showPeerBadge) {
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = Color.Black.copy(alpha = 0.72f),
-                                border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.18f)),
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                                ) {
-                                    Icon(
-                                        Icons.Default.Hub,
-                                        contentDescription = null,
-                                        tint = Color.White,
-                                        modifier = Modifier.size(12.dp),
-                                    )
-                                    Text(
-                                        text = "${card.holdersCount} ${if (card.holdersCount == 1) "peer" else "peers"}",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = Color.White,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                // Bottom-left: Season/Episode + DUB/SUB/Language overlay badges (regex-extracted from title)
-                if (parsedMeta.seasonEpisodeLabel != null || audioSubTags.isNotEmpty()) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .padding(start = 10.dp, bottom = 10.dp),
-                    ) {
-                        parsedMeta.seasonEpisodeLabel?.let { epLabel ->
-                            Surface(
-                                shape = RoundedCornerShape(4.dp),
-                                color = Color(0xFF1565C0).copy(alpha = 0.92f),
-                            ) {
-                                Text(
-                                    text = epLabel,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    color = Color.White,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                )
-                            }
-                        }
-                        audioSubTags.forEach { tag ->
-                            val bg = when (tag) {
-                                "DUAL AUDIO", "DUB" -> Color(0xFF2E7D32).copy(alpha = 0.92f)
-                                "SUB" -> Color(0xFF00838F).copy(alpha = 0.92f)
-                                else -> Color(0xFFEF6C00).copy(alpha = 0.90f)
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(4.dp),
-                                color = bg,
-                            ) {
-                                Text(
-                                    text = tag,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White,
-                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
-                                )
-                            }
-                        }
-                    }
-                }
-                // Bottom-right: Seed count + Resolution/Codec pills (YouTube timestamp-pill style)
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(10.dp),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
+                    if (rank != null) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = if (rank <= 3) Color(0xFFFFCA28).copy(alpha = 0.22f) else colors.surfaceVariant,
+                        ) {
+                            Text(
+                                text = "#$rank",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = if (rank <= 3) Color(0xFFFFCA28) else colors.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                    Text(
+                        text = card.title,
+                        fontSize = 15.sp,
+                        lineHeight = 20.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.onBackground,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                Spacer(Modifier.height(8.dp))
+
+                // Compact text-only badges row (no mesh thumbnails)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                ) {
+                    if (showLiveBadge) {
+                        Surface(
+                            shape = RoundedCornerShape(5.dp),
+                            color = Color(0xFFD32F2F).copy(alpha = 0.90f),
+                        ) {
+                            Text(
+                                text = "● ${card.watchersCount} live",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
                     Surface(
-                        shape = RoundedCornerShape(4.dp),
-                        color = Color.Black.copy(alpha = 0.82f),
+                        shape = RoundedCornerShape(5.dp),
+                        color = colors.surfaceVariant.copy(alpha = 0.9f),
                     ) {
                         Text(
                             text = "▲ $displaySeeds ${if (displaySeeds == 1) "seed" else "seeds"}",
@@ -1277,108 +1108,115 @@ private fun MeshYouTubeCard(
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                         )
                     }
-                    badges.forEach { badge ->
+                    if (showPeerBadge) {
                         Surface(
-                            shape = RoundedCornerShape(4.dp),
-                            color = Color.Black.copy(alpha = 0.82f),
+                            shape = RoundedCornerShape(5.dp),
+                            color = colors.surfaceVariant.copy(alpha = 0.9f),
                         ) {
                             Text(
-                                text = badge,
+                                text = "${card.holdersCount} ${if (card.holdersCount == 1) "peer" else "peers"}",
                                 fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                    parsedMeta.seasonEpisodeLabel?.let { epLabel ->
+                        Surface(
+                            shape = RoundedCornerShape(5.dp),
+                            color = Color(0xFF1565C0).copy(alpha = 0.88f),
+                        ) {
+                            Text(
+                                text = epLabel,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold,
                                 color = Color.White,
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                             )
                         }
                     }
-                }
-                // YouTube-style red watch progress bar along the bottom edge of the thumbnail
-                if (watchProgress != null && watchProgress > 0.01f) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .background(Color.White.copy(alpha = 0.25f)),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .fillMaxWidth(watchProgress.coerceIn(0.02f, 1f))
-                                .background(Color(0xFFFF0000)),
-                        )
+                    badges.forEach { badge ->
+                        Surface(
+                            shape = RoundedCornerShape(5.dp),
+                            color = colors.primaryContainer.copy(alpha = 0.65f),
+                        ) {
+                            Text(
+                                text = badge,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = colors.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
                     }
-                } else if (!card.hasHighResThumb && thumbProgress in 0.01f..0.99f) {
-                    // Subtle live progressive JPEG XL streaming bar (DC -> AC -> HD)
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .fillMaxWidth()
-                            .height(2.dp)
-                            .background(Color.White.copy(alpha = 0.16f)),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .fillMaxWidth(thumbProgress)
-                                .background(Color(0xFFF2CB57)),
-                        )
+                    audioSubTags.forEach { tag ->
+                        val bg = when (tag) {
+                            "DUAL AUDIO", "DUB" -> Color(0xFF2E7D32).copy(alpha = 0.85f)
+                            "SUB" -> Color(0xFF00838F).copy(alpha = 0.85f)
+                            else -> Color(0xFFEF6C00).copy(alpha = 0.82f)
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(5.dp),
+                            color = bg,
+                        ) {
+                            Text(
+                                text = tag,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                            )
+                        }
                     }
                 }
+
+                Spacer(Modifier.height(6.dp))
+
+                Text(
+                    text = buildString {
+                        append(card.category)
+                        if (card.sizeLabel.isNotBlank() && card.sizeLabel != "Unknown") {
+                            append(" · ")
+                            append(card.sizeLabel)
+                        }
+                        val ageMs = (System.currentTimeMillis() - card.updatedAtMs).coerceAtLeast(0L)
+                        val ageLabel = when {
+                            ageMs < 60_000L -> "Just now"
+                            ageMs < 3_600_000L -> "${ageMs / 60_000L}m ago"
+                            ageMs < 86_400_000L -> "${ageMs / 3_600_000L}h ago"
+                            else -> "${ageMs / 86_400_000L}d ago"
+                        }
+                        append(" · ")
+                        append(ageLabel)
+                        append(
+                            when {
+                                inLibrary -> " · History"
+                                card.isLocal -> " · Serving"
+                                else -> " · P2P"
+                            },
+                        )
+                    },
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
 
-            // Full-width metadata row: crisp 15sp title + 13sp subtitle + ⋮
-            Row(
-                verticalAlignment = Alignment.Top,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(
-                        start = if (isGrid) 4.dp else 14.dp,
-                        end = if (isGrid) 0.dp else 4.dp,
-                        top = if (isGrid) 8.dp else 10.dp,
-                        bottom = if (isGrid) 6.dp else 16.dp,
-                    ),
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = card.title,
-                        fontSize = 15.sp,
-                        lineHeight = 20.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = colors.onBackground,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(Modifier.height(3.dp))
-                    Text(
-                        text = buildString {
-                            append(card.category)
-                            if (card.sizeLabel.isNotBlank() && card.sizeLabel != "Unknown") {
-                                append(" · ")
-                                append(card.sizeLabel)
-                            }
-                            val ageMs = (System.currentTimeMillis() - card.updatedAtMs).coerceAtLeast(0L)
-                            val ageLabel = when {
-                                ageMs < 60_000L -> "Just now"
-                                ageMs < 3_600_000L -> "${ageMs / 60_000L}m ago"
-                                ageMs < 86_400_000L -> "${ageMs / 3_600_000L}h ago"
-                                else -> "${ageMs / 86_400_000L}d ago"
-                            }
-                            append(" · ")
-                            append(ageLabel)
-                            append(
-                                when {
-                                    inLibrary -> " · History"
-                                    card.isLocal -> " · Serving"
-                                    else -> " · P2P"
-                                },
-                            )
-                        },
-                        fontSize = 13.sp,
-                        lineHeight = 17.sp,
-                        color = colors.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+            if (watchProgress != null && watchProgress > 0.01f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(colors.onSurface.copy(alpha = 0.14f)),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(watchProgress.coerceIn(0.02f, 1f))
+                            .background(Color(0xFFFF0000)),
                     )
                 }
             }

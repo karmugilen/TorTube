@@ -150,8 +150,8 @@ android {
         // Flavors below set applicationId (com.karmugilen.tortube vs com.karmugilen.tortube.personal).
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
         buildConfigField("boolean", "SHOW_PEER_COUNT", showPeerCount.toString())
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
@@ -276,6 +276,10 @@ dependencies {
 
     // Direct encrypted P2P WebRTC DataChannels (DTLS/SCTP + STUN) for global scaling
     implementation("io.github.webrtc-sdk:android:125.6422.07")
+
+    // Fast zstd compression for P2P mesh catalog (~5x-8x smaller on disk)
+    implementation("com.github.luben:zstd-jni:1.5.6-8@aar")
+    testImplementation("com.github.luben:zstd-jni:1.5.6-8")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")

@@ -17,6 +17,8 @@
 -keep class com.github.awxkee.jxlcoder.** { *; }
 -keep class org.webrtc.** { *; }
 -dontwarn org.webrtc.**
+-keep class com.github.luben.zstd.** { *; }
+-dontwarn com.github.luben.zstd.**
 -dontwarn io.ktor.**
 -dontwarn kotlinx.serialization.**
 -dontwarn org.slf4j.**
