@@ -131,7 +131,7 @@
                            └──────────────────────────────┘
 ```
 
-- **Zero central catalog:** WSS trackers only pass WebRTC handshake signals. Every card (title, magnet, probed resolution/codec/audio/subs, peak seeds — never IPs or thumbnails) lives on peers' devices in a `zstd`-compressed `catalog.jsonl.zst` (~8× compression).
+- **Zero central catalog:** WSS trackers only pass WebRTC handshake signals. Every card (title, magnet, probed resolution/codec/audio/subs, peak seeds) lives on peers' devices in a `zstd`-compressed `catalog.jsonl.zst` (~8× compression).
 - **Self-sustaining gossip:** Adding a torrent (`+ Add to Mesh`) or playing a video gossips its card to online peers, so it stays searchable even after the original device goes offline.
 - **Distributed resilience:** Every phone caches up to **100 MB** locally; once full, eviction keeps overlapping slices across peers so the collective mesh holds far more than any single device.
 
