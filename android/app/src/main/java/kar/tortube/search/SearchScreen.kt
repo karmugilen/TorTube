@@ -1591,30 +1591,30 @@ fun SearchResultCard(
 
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(16.dp),
-        color = colors.surfaceVariant.copy(alpha = if (isDead) 0.22f else 0.42f),
+        shape = RoundedCornerShape(12.dp),
+        color = colors.surfaceVariant.copy(alpha = if (isDead) 0.22f else 0.40f),
         border = BorderStroke(
-            width = if (isP2p) 1.dp else 0.6.dp,
-            color = if (isP2p) colors.primary.copy(alpha = 0.58f) else colors.outlineVariant.copy(alpha = 0.42f),
+            width = if (isP2p) 0.9.dp else 0.5.dp,
+            color = if (isP2p) colors.primary.copy(alpha = 0.55f) else colors.outlineVariant.copy(alpha = 0.38f),
         ),
         modifier = Modifier
             .fillMaxWidth()
-            .tvFocusRing(shape = RoundedCornerShape(16.dp)),
+            .tvFocusRing(shape = RoundedCornerShape(12.dp)),
     ) {
-        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
             Row(
                 verticalAlignment = Alignment.Top,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
                     text = displayTitle,
                     style = MaterialTheme.typography.bodyMedium.copy(
-                        fontSize = 15.sp,
-                        lineHeight = 20.sp,
+                        fontSize = 14.sp,
+                        lineHeight = 18.sp,
                         fontWeight = FontWeight.SemiBold,
                     ),
-                    maxLines = 3,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     color = if (isDead) colors.onSurface.copy(alpha = 0.6f) else colors.onSurface,
                     modifier = Modifier.weight(1f),
@@ -1622,13 +1622,13 @@ fun SearchResultCard(
                 if (onToggleFavorite != null) {
                     IconButton(
                         onClick = onToggleFavorite,
-                        modifier = Modifier.size(28.dp),
+                        modifier = Modifier.size(24.dp),
                     ) {
                         Icon(
                             imageVector = if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
                             contentDescription = if (isFavorite) "Remove favorite" else "Favorite",
                             tint = if (isFavorite) Color(0xFFE91E63) else colors.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(16.dp),
                         )
                     }
                 }
@@ -1636,9 +1636,9 @@ fun SearchResultCard(
 
             // Highlighted metadata pills: Season/Episode, DUB/SUB/Dual Audio, Language, Resolution/Codec/HDR
             if (meta.seasonEpisodeLabel != null || audioSubBadges.isNotEmpty() || qualityBadges.isNotEmpty()) {
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(5.dp))
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1647,23 +1647,23 @@ fun SearchResultCard(
                     meta.seasonEpisodeLabel?.let { epLabel ->
                         Surface(
                             shape = RoundedCornerShape(5.dp),
-                            color = Color(0xFF1976D2).copy(alpha = 0.28f),
-                            border = BorderStroke(0.5.dp, Color(0xFF64B5F6).copy(alpha = 0.65f)),
+                            color = Color(0xFF1976D2).copy(alpha = 0.26f),
+                            border = BorderStroke(0.5.dp, Color(0xFF64B5F6).copy(alpha = 0.60f)),
                         ) {
                             Text(
                                 text = epLabel,
                                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                                 fontWeight = FontWeight.ExtraBold,
                                 color = Color(0xFF90CAF9),
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
                             )
                         }
                     }
                     audioSubBadges.forEach { tag ->
                         val (bg, fg) = when (tag) {
-                            "DUAL AUDIO", "DUB" -> Color(0xFF2E7D32).copy(alpha = 0.28f) to Color(0xFF81C784)
-                            "SUB" -> Color(0xFF00838F).copy(alpha = 0.28f) to Color(0xFF4DD0E1)
-                            else -> Color(0xFFEF6C00).copy(alpha = 0.25f) to Color(0xFFFFB74D)
+                            "DUAL AUDIO", "DUB" -> Color(0xFF2E7D32).copy(alpha = 0.26f) to Color(0xFF81C784)
+                            "SUB" -> Color(0xFF00838F).copy(alpha = 0.26f) to Color(0xFF4DD0E1)
+                            else -> Color(0xFFEF6C00).copy(alpha = 0.24f) to Color(0xFFFFB74D)
                         }
                         Surface(
                             shape = RoundedCornerShape(5.dp),
@@ -1674,7 +1674,7 @@ fun SearchResultCard(
                                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                                 fontWeight = FontWeight.Bold,
                                 color = fg,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
                             )
                         }
                     }
@@ -1693,13 +1693,13 @@ fun SearchResultCard(
                                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                                 fontWeight = FontWeight.Bold,
                                 color = colors.onSurface,
-                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
                             )
                         }
                     }
                 }
             }
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(5.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
