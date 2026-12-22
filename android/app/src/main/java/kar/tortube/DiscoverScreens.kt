@@ -1000,12 +1000,16 @@ private fun MeshYouTubeCard(
     onClick: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val displayTitle = remember(card.title) {
+        val t = card.title.trim()
+        if (t.count { it == '.' } >= 2 && !t.contains(' ')) t.replace('.', ' ') else t
+    }
     val parsedMeta = remember(card.title) { MediaMetadataParser.parse(card.title) }
     val audioSubTags = remember(parsedMeta, card.audioLanguages, card.hasSubtitles) {
         buildList {
             val langs = (card.audioLanguages + parsedMeta.languages).distinct().take(3)
-            if (parsedMeta.isDualAudio || langs.size >= 2 && card.audioLanguages.size >= 2) {
-                if (langs.isEmpty()) add("DUAL AUDIO")
+            if (parsedMeta.isDualAudio || (langs.size >= 2 && card.audioLanguages.size >= 2)) {
+                if (langs.isEmpty()) add("DUAL")
             } else if (parsedMeta.isDub) {
                 add("DUB")
             }
@@ -1025,184 +1029,236 @@ private fun MeshYouTubeCard(
     val showLiveBadge = BuildConfig.SHOW_PEER_COUNT && card.watchersCount > 0
     val showPeerBadge = BuildConfig.SHOW_PEER_COUNT && card.holdersCount > 0
 
+    val isTopRank = rank != null && rank <= 3
+    val isSeries = card.category.equals("Series", ignoreCase = true)
+    val isAnime = card.category.equals("Anime", ignoreCase = true)
+    val tileAccent = when {
+        showLiveBadge -> Color(0xFFEF5350)
+        isTopRank -> Color(0xFFFFCA28)
+        isSeries -> Color(0xFF64B5F6)
+        isAnime -> Color(0xFFCE93D8)
+        else -> colors.primary
+    }
+    val tileIcon = when {
+        isSeries -> Icons.Default.Tv
+        else -> Icons.Default.Movie
+    }
+    val borderColor = when {
+        showLiveBadge -> Color(0xFFEF5350).copy(alpha = 0.55f)
+        isTopRank -> Color(0xFFFFCA28).copy(alpha = 0.50f)
+        else -> colors.outlineVariant.copy(alpha = 0.42f)
+    }
+
     Surface(
         onClick = onClick,
-        color = colors.surfaceVariant.copy(alpha = 0.35f),
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(0.5.dp, colors.outlineVariant.copy(alpha = 0.45f)),
+        color = colors.surfaceVariant.copy(alpha = 0.42f),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(if (showLiveBadge || isTopRank) 1.dp else 0.6.dp, borderColor),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = if (isGrid) 0.dp else 12.dp, vertical = if (isGrid) 0.dp else 4.dp)
-            .tvFocusRing(shape = RoundedCornerShape(14.dp)),
+            .padding(horizontal = if (isGrid) 0.dp else 12.dp, vertical = if (isGrid) 0.dp else 5.dp)
+            .tvFocusRing(shape = RoundedCornerShape(16.dp)),
     ) {
         Column {
-            Column(
+            Row(
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                    .padding(horizontal = 14.dp, vertical = 13.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.Top,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                // Left visual anchor: sleek tinted icon / rank tile
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(
+                            Brush.linearGradient(
+                                colors = listOf(
+                                    tileAccent.copy(alpha = 0.24f),
+                                    tileAccent.copy(alpha = 0.08f),
+                                ),
+                            ),
+                        ),
                 ) {
                     if (rank != null) {
+                        Text(
+                            text = "#$rank",
+                            fontSize = if (rank < 10) 15.sp else 13.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = if (isTopRank) Color(0xFFFFCA28) else colors.onSurface,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = tileIcon,
+                            contentDescription = null,
+                            tint = tileAccent,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                }
+
+                Column(modifier = Modifier.weight(1f)) {
+                    // Title + right-aligned live/seed health pill
+                    Row(
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = displayTitle,
+                            fontSize = 15.sp,
+                            lineHeight = 20.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.onBackground,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
                         Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = if (rank <= 3) Color(0xFFFFCA28).copy(alpha = 0.22f) else colors.surfaceVariant,
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (showLiveBadge) {
+                                Color(0xFFD32F2F).copy(alpha = 0.22f)
+                            } else {
+                                seedColor.copy(alpha = 0.14f)
+                            },
+                            border = BorderStroke(
+                                0.6.dp,
+                                if (showLiveBadge) Color(0xFFEF5350).copy(alpha = 0.65f) else seedColor.copy(alpha = 0.45f),
+                            ),
                         ) {
                             Text(
-                                text = "#$rank",
+                                text = if (showLiveBadge) "● ${card.watchersCount}" else "▲ $displaySeeds",
                                 fontSize = 11.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = if (rank <= 3) Color(0xFFFFCA28) else colors.onSurfaceVariant,
+                                fontWeight = FontWeight.Bold,
+                                color = if (showLiveBadge) Color(0xFFFF8A80) else seedColor,
                                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
                             )
                         }
                     }
-                    Text(
-                        text = card.title,
-                        fontSize = 15.sp,
-                        lineHeight = 20.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = colors.onBackground,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
 
-                Spacer(Modifier.height(8.dp))
-
-                // Compact text-only badges row (no mesh thumbnails)
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                ) {
-                    if (showLiveBadge) {
-                        Surface(
-                            shape = RoundedCornerShape(5.dp),
-                            color = Color(0xFFD32F2F).copy(alpha = 0.90f),
+                    // Refined translucent metadata chips
+                    if (parsedMeta.seasonEpisodeLabel != null || badges.isNotEmpty() || audioSubTags.isNotEmpty()) {
+                        Spacer(Modifier.height(7.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
                         ) {
-                            Text(
-                                text = "● ${card.watchersCount} live",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                            )
+                            parsedMeta.seasonEpisodeLabel?.let { epLabel ->
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = Color(0xFF1976D2).copy(alpha = 0.24f),
+                                    border = BorderStroke(0.5.dp, Color(0xFF64B5F6).copy(alpha = 0.55f)),
+                                ) {
+                                    Text(
+                                        text = epLabel,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = Color(0xFF90CAF9),
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                            badges.forEach { badge ->
+                                val is4kOrHdr = badge.contains("4K", ignoreCase = true) ||
+                                    badge.contains("2160", ignoreCase = true) ||
+                                    badge.equals("HDR", ignoreCase = true)
+                                val chipAccent = if (is4kOrHdr) Color(0xFFFFCA28) else colors.primary
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = chipAccent.copy(alpha = 0.16f),
+                                    border = BorderStroke(0.5.dp, chipAccent.copy(alpha = 0.42f)),
+                                ) {
+                                    Text(
+                                        text = badge,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (is4kOrHdr) Color(0xFFFFE082) else colors.onSurface,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                            audioSubTags.forEach { tag ->
+                                val (tint, textTint) = when (tag) {
+                                    "DUAL", "DUB" -> Color(0xFF4CAF50) to Color(0xFFA5D6A7)
+                                    "SUB" -> Color(0xFF26C6DA) to Color(0xFF80DEEA)
+                                    else -> Color(0xFFFF9800) to Color(0xFFFFCC80)
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = tint.copy(alpha = 0.16f),
+                                    border = BorderStroke(0.5.dp, tint.copy(alpha = 0.42f)),
+                                ) {
+                                    Text(
+                                        text = tag,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = textTint,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
                         }
                     }
-                    Surface(
-                        shape = RoundedCornerShape(5.dp),
-                        color = colors.surfaceVariant.copy(alpha = 0.9f),
+
+                    Spacer(Modifier.height(7.dp))
+
+                    // Clean footer: Category · Size · Age on left, Peers / Status on right
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
-                            text = "▲ $displaySeeds ${if (displaySeeds == 1) "seed" else "seeds"}",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = seedColor,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            text = buildString {
+                                append(card.category)
+                                if (card.sizeLabel.isNotBlank() && card.sizeLabel != "Unknown") {
+                                    append(" · ")
+                                    append(card.sizeLabel)
+                                }
+                                val ageMs = (System.currentTimeMillis() - card.updatedAtMs).coerceAtLeast(0L)
+                                val ageLabel = when {
+                                    ageMs < 60_000L -> "Just now"
+                                    ageMs < 3_600_000L -> "${ageMs / 60_000L}m ago"
+                                    ageMs < 86_400_000L -> "${ageMs / 3_600_000L}h ago"
+                                    else -> "${ageMs / 86_400_000L}d ago"
+                                }
+                                append(" · ")
+                                append(ageLabel)
+                            },
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            color = colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
-                    }
-                    if (showPeerBadge) {
-                        Surface(
-                            shape = RoundedCornerShape(5.dp),
-                            color = colors.surfaceVariant.copy(alpha = 0.9f),
-                        ) {
-                            Text(
-                                text = "${card.holdersCount} ${if (card.holdersCount == 1) "peer" else "peers"}",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        Spacer(Modifier.width(8.dp))
+                        val statusLabel = buildString {
+                            if (showPeerBadge) {
+                                append("${card.holdersCount}p · ")
+                            }
+                            append(
+                                when {
+                                    inLibrary -> "History"
+                                    card.isLocal -> "Serving"
+                                    else -> "Mesh"
+                                },
                             )
                         }
-                    }
-                    parsedMeta.seasonEpisodeLabel?.let { epLabel ->
-                        Surface(
-                            shape = RoundedCornerShape(5.dp),
-                            color = Color(0xFF1565C0).copy(alpha = 0.88f),
-                        ) {
-                            Text(
-                                text = epLabel,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = Color.White,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                            )
-                        }
-                    }
-                    badges.forEach { badge ->
-                        Surface(
-                            shape = RoundedCornerShape(5.dp),
-                            color = colors.primaryContainer.copy(alpha = 0.65f),
-                        ) {
-                            Text(
-                                text = badge,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = colors.onPrimaryContainer,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                            )
-                        }
-                    }
-                    audioSubTags.forEach { tag ->
-                        val bg = when (tag) {
-                            "DUAL AUDIO", "DUB" -> Color(0xFF2E7D32).copy(alpha = 0.85f)
-                            "SUB" -> Color(0xFF00838F).copy(alpha = 0.85f)
-                            else -> Color(0xFFEF6C00).copy(alpha = 0.82f)
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(5.dp),
-                            color = bg,
-                        ) {
-                            Text(
-                                text = tag,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White,
-                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
-                            )
-                        }
+                        Text(
+                            text = statusLabel,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (inLibrary) colors.primary else colors.onSurfaceVariant.copy(alpha = 0.85f),
+                            maxLines = 1,
+                        )
                     }
                 }
-
-                Spacer(Modifier.height(6.dp))
-
-                Text(
-                    text = buildString {
-                        append(card.category)
-                        if (card.sizeLabel.isNotBlank() && card.sizeLabel != "Unknown") {
-                            append(" · ")
-                            append(card.sizeLabel)
-                        }
-                        val ageMs = (System.currentTimeMillis() - card.updatedAtMs).coerceAtLeast(0L)
-                        val ageLabel = when {
-                            ageMs < 60_000L -> "Just now"
-                            ageMs < 3_600_000L -> "${ageMs / 60_000L}m ago"
-                            ageMs < 86_400_000L -> "${ageMs / 3_600_000L}h ago"
-                            else -> "${ageMs / 86_400_000L}d ago"
-                        }
-                        append(" · ")
-                        append(ageLabel)
-                        append(
-                            when {
-                                inLibrary -> " · History"
-                                card.isLocal -> " · Serving"
-                                else -> " · P2P"
-                            },
-                        )
-                    },
-                    fontSize = 12.sp,
-                    lineHeight = 16.sp,
-                    color = colors.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
             }
 
             if (watchProgress != null && watchProgress > 0.01f) {
@@ -1210,13 +1266,13 @@ private fun MeshYouTubeCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(3.dp)
-                        .background(colors.onSurface.copy(alpha = 0.14f)),
+                        .background(colors.onSurface.copy(alpha = 0.12f)),
                 ) {
                     Box(
                         modifier = Modifier
                             .fillMaxHeight()
                             .fillMaxWidth(watchProgress.coerceIn(0.02f, 1f))
-                            .background(Color(0xFFFF0000)),
+                            .background(Color(0xFFFF1744)),
                     )
                 }
             }

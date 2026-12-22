@@ -1584,97 +1584,36 @@ fun SearchResultCard(
             if (meshCard?.hasSubtitles == true && "SUB" !in this) add("SUB")
         }
     }
-    // Strictly P2P network thumbnails ONLY (real app-generated JXL frames from downloaded/streamed videos).
-    // Web indexer cards do NOT show thumbnails.
-    val p2pThumbBitmap by produceState(
-        initialValue = if (isP2p && magnetHash != null) {
-            mesh?.cachedHighResThumb(magnetHash) ?: mesh?.cachedPreviewThumb(magnetHash)
-        } else null,
-        isP2p,
-        magnetHash,
-    ) {
-        if (kar.tortube.BuildConfig.PERSONAL && isP2p && value == null && magnetHash != null && mesh != null) {
-            value = mesh.loadHighResThumb(magnetHash)
-                ?: mesh.cards.value.firstOrNull { it.infoHash.equals(magnetHash, ignoreCase = true) }
-                    ?.let { mesh.loadPreviewThumb(it) }
-        }
+    val displayTitle = remember(torrent.name) {
+        val t = torrent.name.trim()
+        if (t.count { it == '.' } >= 2 && !t.contains(' ')) t.replace('.', ' ') else t
     }
 
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(16.dp),
         color = colors.surfaceVariant.copy(alpha = if (isDead) 0.22f else 0.42f),
         border = BorderStroke(
-            width = if (isP2p) 1.dp else 0.5.dp,
-            color = if (isP2p) colors.primary.copy(alpha = 0.65f) else colors.outlineVariant.copy(alpha = 0.4f),
+            width = if (isP2p) 1.dp else 0.6.dp,
+            color = if (isP2p) colors.primary.copy(alpha = 0.58f) else colors.outlineVariant.copy(alpha = 0.42f),
         ),
         modifier = Modifier
             .fillMaxWidth()
-            .tvFocusRing(shape = RoundedCornerShape(12.dp)),
+            .tvFocusRing(shape = RoundedCornerShape(16.dp)),
     ) {
-        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
             Row(
                 verticalAlignment = Alignment.Top,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                // Thumbnail ONLY in personal build for cards from our TorTube P2P network
-                if (kar.tortube.BuildConfig.PERSONAL && isP2p) {
-                    val bmp = p2pThumbBitmap
-                    if (bmp != null) {
-                        Box(
-                            modifier = Modifier
-                                .width(104.dp)
-                                .height(58.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(colors.surfaceVariant),
-                        ) {
-                            Image(
-                                bitmap = bmp.asImageBitmap(),
-                                contentDescription = null,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                            meta.seasonEpisodeLabel?.let { ep ->
-                                Surface(
-                                    shape = RoundedCornerShape(4.dp),
-                                    color = Color(0xFF1565C0).copy(alpha = 0.92f),
-                                    modifier = Modifier
-                                        .align(Alignment.TopStart)
-                                        .padding(3.dp),
-                                ) {
-                                    Text(
-                                        text = ep,
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        color = Color.White,
-                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
-                                    )
-                                }
-                            }
-                            meta.resolution?.let { res ->
-                                Surface(
-                                    shape = RoundedCornerShape(4.dp),
-                                    color = Color.Black.copy(alpha = 0.82f),
-                                    modifier = Modifier
-                                        .align(Alignment.BottomEnd)
-                                        .padding(3.dp),
-                                ) {
-                                    Text(
-                                        text = res.label,
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color.White,
-                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
                 Text(
-                    text = torrent.name,
-                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                    text = displayTitle,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = 15.sp,
+                        lineHeight = 20.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
                     maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                     color = if (isDead) colors.onSurface.copy(alpha = 0.6f) else colors.onSurface,
