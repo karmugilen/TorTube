@@ -122,7 +122,7 @@
                                          ▼    ▼
                            ┌──────────────────────────────┐
                            │          Phone C             │
-                           │  Searches "movie"            │
+                           │  Searches "big buck bunny"   │
                            │  1. Instant local zstd hit   │
                            │  2. Parallel peer search     │
                            │  3. Dedupe by infoHash,      │
