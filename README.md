@@ -99,6 +99,42 @@
 - **App (`android/app`, `android/core`):** Owns the Material 3 Compose UI, P2P mesh coordinator (`kar.tortube.mesh`), search (`kar.tortube.search`), foreground service, and built-in `mpv` player.
 - **Rust Engine (`engine-rs`):** In-process JNI shared library (`libengine.so`) with playhead-first scheduling, seek hedging, and BitTorrent 2.0 leaf-hash verification.
 
+### How the P2P Mesh works
+
+```
+                 Public WSS Relays (signaling only — no catalog stored)
+              ┌──────────────────────────────────────────────────────────┐
+              │  openwebtorrent.com · webtorrent.dev · novage.com.ua     │
+              └───────────────▲──────────────────────────▲───────────────┘
+                              │ WebRTC offer / answer    │
+                              │ (works across 4G/5G NAT) │
+                              │                          │
+      ┌───────────────────────┴────────┐        ┌────────┴───────────────────────┐
+      │          Phone A               │        │          Phone B               │
+      │  + Add to Mesh / Plays video   │◄══════►│  Direct encrypted WebRTC       │
+      │                                │ Gossip │  DataChannel (text cards only) │
+      │  Local catalog.jsonl.zst       │  +     │                                │
+      │  (zstd · ≤100 MB · ~200k cards)│ Search │  Local catalog.jsonl.zst       │
+      └───────────────▲────────────────┘        └────────────────▲───────────────┘
+                      │                                          │
+                      │         Direct WebRTC / LAN / DHT        │
+                      └──────────────────┐    ┌──────────────────┘
+                                         ▼    ▼
+                           ┌──────────────────────────────┐
+                           │          Phone C             │
+                           │  Searches "movie"            │
+                           │  1. Instant local zstd hit   │
+                           │  2. Parallel peer search     │
+                           │  3. Dedupe by infoHash,      │
+                           │     keep peak seed count     │
+                           │  4. Save & relay to others   │
+                           └──────────────────────────────┘
+```
+
+- **Zero central catalog:** WSS trackers only pass WebRTC handshake signals. Every card (title, magnet, probed resolution/codec/audio/subs, peak seeds — never IPs or thumbnails) lives on peers' devices in a `zstd`-compressed `catalog.jsonl.zst` (~8× compression).
+- **Self-sustaining gossip:** Adding a torrent (`+ Add to Mesh`) or playing a video gossips its card to online peers, so it stays searchable even after the original device goes offline.
+- **Distributed resilience:** Every phone caches up to **100 MB** locally; once full, eviction keeps overlapping slices across peers so the collective mesh holds far more than any single device.
+
 More detail: [Direct Play](docs/DIRECT_PLAY.md) · [Signing](docs/SIGNING.md) · [Privacy](PRIVACY.md)
 
 ---
