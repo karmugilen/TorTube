@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Search
@@ -50,11 +51,12 @@ val NavPillClearance = 104.dp
 fun TorTubeNavPill(
     current: MainTab,
     onSelect: (MainTab) -> Unit,
+    onAddToMesh: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(
-        modifier = modifier.widthIn(max = 380.dp),
+        modifier = modifier.widthIn(max = 400.dp),
         shape = RoundedCornerShape(50),
         color = colors.surfaceContainer.copy(alpha = 0.96f),
         tonalElevation = 3.dp,
@@ -85,24 +87,84 @@ fun TorTubeNavPill(
                     onClick = { onSelect(MainTab.Trending) },
                     modifier = Modifier.weight(1f),
                 )
+                NavPillAddAction(
+                    label = "Add",
+                    onClick = onAddToMesh,
+                    modifier = Modifier.weight(0.95f),
+                )
+                NavPillItem(
+                    label = "Search",
+                    selectedIcon = Icons.Filled.Search,
+                    icon = Icons.Outlined.Search,
+                    selected = current == MainTab.Search,
+                    onClick = { onSelect(MainTab.Search) },
+                    modifier = Modifier.weight(1f),
+                )
+                NavPillItem(
+                    label = "History",
+                    selectedIcon = Icons.Filled.History,
+                    icon = Icons.Outlined.History,
+                    selected = current == MainTab.Library,
+                    onClick = { onSelect(MainTab.Library) },
+                    modifier = Modifier.weight(1f),
+                )
+            } else {
+                NavPillItem(
+                    label = "Search",
+                    selectedIcon = Icons.Filled.Search,
+                    icon = Icons.Outlined.Search,
+                    selected = current == MainTab.Search,
+                    onClick = { onSelect(MainTab.Search) },
+                    modifier = Modifier.weight(1f),
+                )
+                NavPillAddAction(
+                    label = "Add to Mesh",
+                    onClick = onAddToMesh,
+                    modifier = Modifier.weight(1.15f),
+                )
+                NavPillItem(
+                    label = "History",
+                    selectedIcon = Icons.Filled.History,
+                    icon = Icons.Outlined.History,
+                    selected = current == MainTab.Library,
+                    onClick = { onSelect(MainTab.Library) },
+                    modifier = Modifier.weight(1f),
+                )
             }
-            NavPillItem(
-                label = "Search",
-                selectedIcon = Icons.Filled.Search,
-                icon = Icons.Outlined.Search,
-                selected = current == MainTab.Search,
-                onClick = { onSelect(MainTab.Search) },
-                modifier = Modifier.weight(1f),
-            )
-            NavPillItem(
-                label = "History",
-                selectedIcon = Icons.Filled.History,
-                icon = Icons.Outlined.History,
-                selected = current == MainTab.Library,
-                onClick = { onSelect(MainTab.Library) },
-                modifier = Modifier.weight(1f),
-            )
         }
+    }
+}
+
+@Composable
+private fun NavPillAddAction(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(50))
+            .background(colors.primaryContainer.copy(alpha = 0.85f))
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(vertical = 7.dp, horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Filled.Add,
+            contentDescription = label,
+            tint = colors.onPrimaryContainer,
+            modifier = Modifier.size(21.dp),
+        )
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            lineHeight = 13.sp,
+            fontWeight = FontWeight.Bold,
+            color = colors.onPrimaryContainer,
+            maxLines = 1,
+        )
     }
 }
 

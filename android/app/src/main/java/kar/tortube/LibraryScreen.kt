@@ -287,25 +287,6 @@ fun LibraryScreen(
                 }
             }
         },
-        floatingActionButton = {
-            if (!inSelectionMode && !isTv) {
-                ExtendedFloatingActionButton(
-                    onClick = onAdd,
-                    modifier = Modifier
-                        .navigationBarsPadding()
-                        .padding(bottom = 86.dp),
-                    icon = { Icon(Icons.Default.Add, contentDescription = null) },
-                    text = {
-                        Text(
-                            "Add torrent",
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                        )
-                    },
-                    containerColor = colors.primaryContainer,
-                    contentColor = colors.onPrimaryContainer,
-                )
-            }
-        },
     ) { padding ->
         val smallLayout = !isTv && state.homeLayout == HomeLayout.Small
         val useGrid = isTv || (isTabletScreen() && !smallLayout)

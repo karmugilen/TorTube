@@ -661,6 +661,7 @@ class MainActivity : ComponentActivity() {
                     TorTubeNavPill(
                         current = state.activeTab,
                         onSelect = session::selectTab,
+                        onAddToMesh = session::openAddSheet,
                     )
                 }
             }
