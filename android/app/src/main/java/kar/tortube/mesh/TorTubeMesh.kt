@@ -258,7 +258,10 @@ class TorTubeMesh(context: Context) {
         }
     }
 
-    private val cardMap = ConcurrentHashMap<String, MeshVideoCard>()
+    private val catalogDb = MeshCatalogDb(appContext, relayStore.catalogDbFile)
+
+    /** Direct O(1) primary-key lookup from the on-disk SQLite catalog. */
+    fun getCard(infoHash: String): MeshVideoCard? = catalogDb.get(infoHash)
     // infoHash -> (peerId -> lastSeenMs) for live "Playing Now" count
     private val watchers = ConcurrentHashMap<String, ConcurrentHashMap<String, Long>>()
     // infoHashes this device is actively watching right now (heartbeated until stopWatching())
@@ -293,7 +296,6 @@ class TorTubeMesh(context: Context) {
     private val seenSearchIds = ConcurrentHashMap<String, Long>()
     private val searchForwardOrigin = ConcurrentHashMap<String, SearchOrigin>()
     private val gossipDiverseCursor = AtomicInteger(0)
-    private val catalogSaveScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
     private val emitCardsScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
     // In-flight progressive HD JXL thumbnail downloads from peers
     private val thumbDownloads = ConcurrentHashMap<String, ThumbDownloadSession>()
@@ -554,7 +556,7 @@ class TorTubeMesh(context: Context) {
         if (hash.isBlank()) return
         blockedHashes.add(hash)
         prefs.edit().putStringSet(KEY_BLOCKED_HASHES, blockedHashes.toSet()).apply()
-        cardMap.remove(hash)
+        catalogDb.delete(hash)
         watchers.remove(hash)
         holders.remove(hash)
         remotePinnedIndex.remove(hash)
@@ -563,7 +565,6 @@ class TorTubeMesh(context: Context) {
             relayStore.deletePinnedPieces(hash)
             runCatching { relayStore.thumbFile(hash).delete() }
             emitCards()
-            saveCatalogToDisk()
             updateStatus()
         }
     }
@@ -613,10 +614,8 @@ class TorTubeMesh(context: Context) {
         for (h in activeHashes) {
             watchers[h]?.remove(selfPeerId)
             watchers[h]?.remove(nodeIdHex)
-            cardMap[h]?.let { cur ->
-                val rem = watchers[h]?.size ?: 0
-                if (cur.watchersCount != rem) cardMap[h] = cur.copy(watchersCount = rem)
-            }
+            val rem = watchers[h]?.size ?: 0
+            catalogDb.updateWatchers(h, rem)
         }
         scope.launch {
             for (h in activeHashes) {
@@ -653,21 +652,16 @@ class TorTubeMesh(context: Context) {
         if (hash.length != 40) return
         scope.launch {
             relayStore.deletePinnedPieces(hash)
-            cardMap[hash]?.let { existing ->
-                cardMap[hash] = existing.copy(pinnedPiecesCount = 0)
-            }
+            catalogDb.updatePinnedPieces(hash, 0)
             emitCards()
-            saveCatalogToDisk()
             updateStatus()
         }
     }
 
     private fun enforceRelayBudget(): Boolean {
-        val evicted = relayStore.enforceBudget(cardMap, selfPeerId)
-        refreshThumbFlags()
+        val evicted = relayStore.enforceBudget(catalogDb, selfPeerId)
         if (evicted.isEmpty()) return false
         for (ih in evicted) {
-            cardMap.remove(ih)
             watchers.remove(ih)
             holders.remove(ih)
             remotePinnedIndex.remove(ih)
@@ -680,10 +674,8 @@ class TorTubeMesh(context: Context) {
         relayStore.setBudgetMb(mb)
         scope.launch {
             val evicted = enforceRelayBudget()
-            refreshThumbFlags()
             if (evicted) {
                 emitCards()
-                saveCatalogToDisk()
             }
             updateStatus()
         }
@@ -693,12 +685,8 @@ class TorTubeMesh(context: Context) {
         scope.launch {
             relayStore.clearAllThumbs()
             thumbDownloads.clear()
-            cardMap.entries.removeIf { !it.value.isLocal }
-            for ((ih, card) in cardMap) {
-                cardMap[ih] = card.copy(hasHighResThumb = false, hdThumbBytes = 0)
-            }
+            catalogDb.clearRemoteCards()
             emitCards()
-            saveCatalogToDisk()
             updateStatus()
         }
     }
@@ -848,7 +836,7 @@ class TorTubeMesh(context: Context) {
     fun requestHighResThumb(infoHash: String) {
         if (!BuildConfig.PERSONAL) return
         if (relayStore.hasThumb(infoHash)) return
-        val card = cardMap[infoHash] ?: return
+        val card = catalogDb.get(infoHash) ?: return
         if (card.hdThumbBytes <= 0) return
         val holderIds = holders[infoHash]?.keys.orEmpty()
 
@@ -974,7 +962,6 @@ class TorTubeMesh(context: Context) {
             if (changed) {
                 enforceRelayBudget()
                 emitCards()
-                saveCatalogToDisk()
                 updateStatus()
                 if (_sharingEnabled.value) {
                     gossipTopCards()
@@ -1001,13 +988,10 @@ class TorTubeMesh(context: Context) {
             if (safeMode && MediaMetadataParser.isNsfw(entry.title)) return@launch
             activeLocalWatchHashes.add(hash)
             val count = recordWatcher(hash, selfPeerId, now)
-            cardMap[hash]?.let { card ->
-                cardMap[hash] = card.copy(watchersCount = count, updatedAtMs = now)
-            }
-            if (changed || cardMap.containsKey(hash)) {
+            val watchUpdated = catalogDb.updateWatchers(hash, count, now)
+            if (changed || watchUpdated) {
                 enforceRelayBudget()
                 emitCards()
-                saveCatalogToDisk()
                 updateStatus()
             }
             if (_sharingEnabled.value) {
@@ -1019,7 +1003,7 @@ class TorTubeMesh(context: Context) {
                 }.toString()
                 broadcastMeshFrame(payload)
                 gossipTopCards()
-                cardMap[hash]?.let { c ->
+                catalogDb.get(hash)?.let { c ->
                     wssSignaler.broadcastFrame(buildCardJson(c, type = "card").toString())
                 }
             }
@@ -1043,7 +1027,7 @@ class TorTubeMesh(context: Context) {
             buildCanonicalMagnet(hash, title)
         }
 
-        val existing = cardMap[hash]
+        val existing = catalogDb.get(hash)
         val previewB64: String? = null
         val hasHd = false
         val hdBytes = 0
@@ -1085,7 +1069,7 @@ class TorTubeMesh(context: Context) {
             (pinnedIndices.size > (existing?.pinnedPiecesCount ?: 0)) ||
             (bestSeeds > (existing?.seedersCount ?: 0))
         if (existing == null || thumbImproved || existing.title != title) {
-            cardMap[hash] = updated
+            catalogDb.upsert(updated)
             return true
         }
         return false
@@ -1132,7 +1116,7 @@ class TorTubeMesh(context: Context) {
             .take(6)
         val cleanCodec = codec?.trim()?.takeIf { it.isNotBlank() }
         val cleanRes = resolution?.trim()?.takeIf { it.isNotBlank() }
-        val existing = cardMap[hash]
+        val existing = catalogDb.get(hash)
         val now = System.currentTimeMillis()
         val updated = if (existing != null) {
             val bestSeeds = maxOf(seedersCount.coerceAtLeast(0), existing.seedersCount)
@@ -1190,10 +1174,9 @@ class TorTubeMesh(context: Context) {
                 originPeerId = selfPeerId,
             )
         }
-        cardMap[hash] = updated
+        catalogDb.upsert(updated)
         enforceRelayBudget()
         emitCards()
-        saveCatalogToDisk()
         if (_sharingEnabled.value) {
             scope.launch(Dispatchers.IO) {
                 broadcastMeshFrame(buildCardJson(updated, type = "card").toString())
@@ -1220,7 +1203,7 @@ class TorTubeMesh(context: Context) {
             .distinct()
             .take(6)
         if (cleanLangs.isEmpty() && !hasSubtitles) return
-        val existing = cardMap[hash] ?: return
+        val existing = catalogDb.get(hash) ?: return
         val mergedLangs = if (cleanLangs.isNotEmpty()) cleanLangs else existing.audioLanguages
         val mergedSubs = existing.hasSubtitles || hasSubtitles
         if (mergedLangs == existing.audioLanguages && mergedSubs == existing.hasSubtitles) return
@@ -1229,9 +1212,8 @@ class TorTubeMesh(context: Context) {
             hasSubtitles = mergedSubs,
             updatedAtMs = System.currentTimeMillis(),
         )
-        cardMap[hash] = updated
+        catalogDb.upsert(updated)
         emitCards()
-        saveCatalogToDisk()
         if (_sharingEnabled.value) {
             scope.launch(Dispatchers.IO) {
                 broadcastMeshFrame(buildCardJson(updated, type = "card").toString())
@@ -1252,34 +1234,36 @@ class TorTubeMesh(context: Context) {
         val now = System.currentTimeMillis()
         activeLocalWatchHashes.add(hash)
         val count = recordWatcher(hash, selfPeerId, now)
-        val existing = cardMap[hash]
+        val existing = catalogDb.get(hash)
         if (existing != null) {
-            cardMap[hash] = existing.copy(
-                watchersCount = count,
-                seedersCount = maxOf(seedersCount, existing.seedersCount),
-                updatedAtMs = now,
+            catalogDb.upsert(
+                existing.copy(
+                    watchersCount = count,
+                    seedersCount = maxOf(seedersCount, existing.seedersCount),
+                    updatedAtMs = now,
+                ),
             )
             emitCards()
-            saveCatalogToDisk()
         } else if (!title.isNullOrBlank()) {
             val parsed = MediaMetadataParser.parse(title)
-            cardMap[hash] = MeshVideoCard(
-                infoHash = hash,
-                title = title.trim(),
-                magnet = magnet,
-                category = inferCategory(title),
-                codec = parsed.codec?.shortLabel,
-                resolution = parsed.resolution?.label,
-                isHdr = parsed.isHdr,
-                seedersCount = seedersCount,
-                watchersCount = count,
-                holdersCount = 1,
-                updatedAtMs = now,
-                isLocal = true,
-                originPeerId = nodeIdHex,
+            catalogDb.upsert(
+                MeshVideoCard(
+                    infoHash = hash,
+                    title = title.trim(),
+                    magnet = magnet,
+                    category = inferCategory(title),
+                    codec = parsed.codec?.shortLabel,
+                    resolution = parsed.resolution?.label,
+                    isHdr = parsed.isHdr,
+                    seedersCount = seedersCount,
+                    watchersCount = count,
+                    holdersCount = 1,
+                    updatedAtMs = now,
+                    isLocal = true,
+                    originPeerId = nodeIdHex,
+                ),
             )
             emitCards()
-            saveCatalogToDisk()
         }
         if (_sharingEnabled.value) {
             scope.launch {
@@ -1308,12 +1292,8 @@ class TorTubeMesh(context: Context) {
         map?.remove(nodeIdHex)
         map?.remove(selfPeerId)
         val remaining = map?.size ?: 0
-        cardMap[hash]?.let { existing ->
-            if (existing.watchersCount != remaining) {
-                cardMap[hash] = existing.copy(watchersCount = remaining)
-                emitCards()
-                saveCatalogToDisk()
-            }
+        if (catalogDb.updateWatchers(hash, remaining)) {
+            emitCards()
         }
         if (_sharingEnabled.value) {
             scope.launch {
@@ -1339,16 +1319,13 @@ class TorTubeMesh(context: Context) {
     fun searchMesh(query: String, safeMode: Boolean, onRemoteCard: (MeshVideoCard) -> Unit): List<MeshVideoCard> {
         val q = normalizeSearchText(query.trim())
         if (q.isEmpty()) return emptyList()
-        val tokens = q.split(Regex("\\s+")).filter { it.isNotBlank() }
 
-        val localMatches = cardMap.values
-            .filter { card ->
-                if (isBlocked(card.infoHash)) return@filter false
-                if (safeMode && MediaMetadataParser.isNsfw(card.title)) return@filter false
-                val hay = normalizeSearchText("${card.title} ${card.codec.orEmpty()} ${card.resolution.orEmpty()}")
-                tokens.all { it in hay }
-            }
-            .sortedByDescending { it.watchersCount }
+        val localMatches = catalogDb.search(
+            query = q,
+            safeMode = safeMode,
+            blockedHashes = blockedHashes,
+            limit = 80,
+        )
 
         val reqId = "${nodeIdHex.take(8)}_${txSeq.getAndIncrement()}"
         seenSearchIds[reqId] = System.currentTimeMillis()
@@ -1416,17 +1393,14 @@ class TorTubeMesh(context: Context) {
             ?.toHashSet()
             ?: HashSet()
 
-        val tokens = q.split(Regex("\\s+")).filter { it.isNotBlank() }
         val maxResults = if (origin is SearchOrigin.Wss) 8 else 16
-        val matches = cardMap.values
-            .filter { c ->
-                !isBlocked(c.infoHash) &&
-                    (!BuildConfig.PERSONAL || !MediaMetadataParser.isNsfw(c.title)) &&
-                    c.infoHash.take(8) !in havePrefixes &&
-                    tokens.all { it in normalizeSearchText("${c.title} ${c.codec.orEmpty()} ${c.resolution.orEmpty()}") }
-            }
-            .sortedByDescending { (if (it.hasHighResThumb) 10_000L else 0L) + it.watchersCount * 100L + it.holdersCount }
-            .take(maxResults)
+        val matches = catalogDb.search(
+            query = q,
+            safeMode = BuildConfig.PERSONAL,
+            blockedHashes = blockedHashes,
+            excludePrefixes = havePrefixes,
+            limit = maxResults,
+        )
 
         if (matches.isNotEmpty()) {
             when (origin) {
@@ -1789,25 +1763,19 @@ class TorTubeMesh(context: Context) {
     private suspend fun scrapeCatalogSeeders(force: Boolean = false) {
         val now = System.currentTimeMillis()
         if (!force && now - lastScrapeAtMs < SCRAPE_INTERVAL_MS) return
-        val hashes = cardMap.values
-            .sortedByDescending { it.watchersCount * 10_000L + it.updatedAtMs / 60_000L }
-            .take(40)
-            .map { it.infoHash }
+        val hashes = catalogDb.getTopHashesForScrape(40)
         if (hashes.isEmpty()) return
         lastScrapeAtMs = now
         val results = runCatching { UdpTrackerScraper.scrape(hashes) }.getOrDefault(emptyMap())
         if (results.isEmpty()) return
         var changed = false
         for ((ih, sr) in results) {
-            val card = cardMap[ih] ?: continue
-            if (sr.seeders != card.seedersCount) {
-                cardMap[ih] = card.copy(seedersCount = sr.seeders)
+            if (catalogDb.updateSeeders(ih, sr.seeders)) {
                 changed = true
             }
         }
         if (changed) {
             emitCards()
-            saveCatalogToDisk()
         }
     }
 
@@ -1832,9 +1800,7 @@ class TorTubeMesh(context: Context) {
                     val now = System.currentTimeMillis()
                     for (watchHash in activeLocalWatchHashes) {
                         val c = recordWatcher(watchHash, selfPeerId, now)
-                        cardMap[watchHash]?.let { cur ->
-                            if (cur.watchersCount != c) cardMap[watchHash] = cur.copy(watchersCount = c)
-                        }
+                        catalogDb.updateWatchers(watchHash, c)
                         val pulseMsg = buildJsonObject {
                             put("t", "pulse")
                             put("ih", watchHash)
@@ -1851,7 +1817,6 @@ class TorTubeMesh(context: Context) {
             pruneStaleEntries()
             if (enforceRelayBudget()) {
                 emitCards()
-                saveCatalogToDisk()
             }
             updateStatus()
             delay(10_000)
@@ -2065,7 +2030,7 @@ class TorTubeMesh(context: Context) {
     private fun buildHelloJson(): String = buildJsonObject {
         put("t", "hello")
         put("p", selfPeerId)
-        put("c", cardMap.size)
+        put("c", catalogDb.count())
         if (btListenPort in 1..65535) put("bt", btListenPort)
         if (tcpListenPort in 1..65535) put("tp", tcpListenPort)
     }.toString()
@@ -2078,7 +2043,7 @@ class TorTubeMesh(context: Context) {
         val ack = buildJsonObject {
             put("t", "ack")
             put("p", selfPeerId)
-            put("c", cardMap.size)
+            put("c", catalogDb.count())
             if (btListenPort in 1..65535) put("bt", btListenPort)
             if (tcpListenPort in 1..65535) put("tp", tcpListenPort)
         }.toString()
@@ -2188,11 +2153,8 @@ class TorTubeMesh(context: Context) {
             "pulse" -> {
                 val ih = obj["ih"]?.jsonPrimitive?.content ?: return
                 val count = recordWatcher(ih, remotePeerId, System.currentTimeMillis())
-                cardMap[ih]?.let { existing ->
-                    if (existing.watchersCount != count) {
-                        cardMap[ih] = existing.copy(watchersCount = count)
-                        emitCards()
-                    }
+                if (catalogDb.updateWatchers(ih, count)) {
+                    emitCards()
                 }
             }
             "stop" -> {
@@ -2200,11 +2162,8 @@ class TorTubeMesh(context: Context) {
                 val map = watchers[ih]
                 map?.remove(remotePeerId)
                 val remaining = map?.size ?: 0
-                cardMap[ih]?.let { existing ->
-                    if (existing.watchersCount != remaining) {
-                        cardMap[ih] = existing.copy(watchersCount = remaining)
-                        emitCards()
-                    }
+                if (catalogDb.updateWatchers(ih, remaining)) {
+                    emitCards()
                 }
             }
             "bye" -> {
@@ -2322,13 +2281,12 @@ class TorTubeMesh(context: Context) {
             pieceDownloads.remove(key)
             val fullBytes = session.assemble()
             if (relayStore.savePinnedPiece(ih, pieceIdx, fullBytes)) {
-                val evicted = enforceRelayBudget()
+                enforceRelayBudget()
                 val pinned = relayStore.pinnedPieceIndices(ih).size
-                cardMap[ih]?.let { existing ->
-                    cardMap[ih] = existing.copy(pinnedPiecesCount = maxOf(existing.pinnedPiecesCount, pinned))
+                catalogDb.get(ih)?.let { existing ->
+                    catalogDb.updatePinnedPieces(ih, maxOf(existing.pinnedPiecesCount, pinned))
                 }
                 emitCards()
-                if (evicted) saveCatalogToDisk()
                 updateStatus()
             }
         } else {
@@ -2466,17 +2424,16 @@ class TorTubeMesh(context: Context) {
     private fun onHighResThumbCached(ih: String, bytesSize: Int) {
         val now = System.currentTimeMillis()
         recordHolder(ih, selfPeerId, now)
-        val updated = cardMap[ih]?.let { cur ->
+        val updated = catalogDb.get(ih)?.let { cur ->
             val liveH = computeLiveHoldersCount(ih, cur)
             cur.copy(
                 hasHighResThumb = true,
                 hdThumbBytes = bytesSize,
                 holdersCount = liveH,
-            ).also { cardMap[ih] = it }
+            ).also { catalogDb.upsert(it) }
         }
         enforceRelayBudget()
         emitCards()
-        saveCatalogToDisk()
         updateStatus()
         if (_sharingEnabled.value && !presencePaused && updated != null) {
             scope.launch {
@@ -2487,7 +2444,7 @@ class TorTubeMesh(context: Context) {
         }
     }
 
-    private fun computeLiveHoldersCount(infoHash: String, existing: MeshVideoCard? = cardMap[infoHash]): Int {
+    private fun computeLiveHoldersCount(infoHash: String, existing: MeshVideoCard? = catalogDb.get(infoHash)): Int {
         val remoteLive = holders[infoHash]?.keys?.count { pid ->
             pid != selfPeerId && pid != nodeIdHex && verifiedPeers.containsKey(pid)
         } ?: 0
@@ -2499,17 +2456,18 @@ class TorTubeMesh(context: Context) {
         rtcTransport.closePeer(remotePeerId)
         val removed = verifiedPeers.remove(remotePeerId) != null
         var cardsChanged = false
-        for ((_, map) in watchers) {
-            map.remove(remotePeerId)
+        val touchedHashes = LinkedHashSet<String>()
+        for ((ih, map) in watchers) {
+            if (map.remove(remotePeerId) != null) touchedHashes.add(ih)
         }
-        for ((_, map) in holders) {
-            map.remove(remotePeerId)
+        for ((ih, map) in holders) {
+            if (map.remove(remotePeerId) != null) touchedHashes.add(ih)
         }
-        for ((ih, card) in cardMap) {
+        for (ih in touchedHashes) {
+            val card = catalogDb.get(ih) ?: continue
             val liveW = watchers[ih]?.size ?: 0
             val liveH = computeLiveHoldersCount(ih, card)
-            if (card.watchersCount != liveW || card.holdersCount != liveH) {
-                cardMap[ih] = card.copy(watchersCount = liveW, holdersCount = liveH)
+            if (catalogDb.updateWatchersAndHolders(ih, liveW, liveH)) {
                 cardsChanged = true
             }
         }
@@ -2518,7 +2476,7 @@ class TorTubeMesh(context: Context) {
     }
 
     private fun mergeRemoteCard(incoming: MeshVideoCard, sender: InetSocketAddress?) {
-        val existing = cardMap[incoming.infoHash]
+        val existing = catalogDb.get(incoming.infoHash)
         val hasLocalHd = relayStore.hasThumb(incoming.infoHash)
         // Live watcher & holder counts come strictly from live peers (never stale gossip maxOf)
         val liveWatchers = watchers[incoming.infoHash]?.size ?: 0
@@ -2546,36 +2504,37 @@ class TorTubeMesh(context: Context) {
                 updatedAtMs = maxOf(existing.updatedAtMs, incoming.updatedAtMs),
             )
         }
-        cardMap[incoming.infoHash] = merged
+        catalogDb.upsert(merged)
         enforceRelayBudget()
         emitCards()
-        saveCatalogToDisk()
         // Lazy on-scroll HD JXL fetch: do NOT eagerly download HD thumbnails for every background
         // gossiped card. HD JXL thumbnails are fetched on-demand when the user scrolls near a card
         // (or opens it), keeping each device's 100 MB relay store diverse & personal.
     }
 
     /**
-     * Picks a balanced gossip mix: half top-trending/live cards (keeps Trending accurate) +
-     * half rotating diverse cards from across the catalog (gives every peer unique Home variety!).
+     * Picks a balanced gossip mix directly from SQLite: half top-trending/live cards +
+     * half rotating diverse slice across the entire on-disk catalog (zero full-table RAM copy).
      */
     private fun pickDiverseGossipCards(limit: Int): List<MeshVideoCard> {
-        val eligible = cardMap.values
-            .filter { (!BuildConfig.PERSONAL || !MediaMetadataParser.isNsfw(it.title)) && !isBlocked(it.infoHash) }
-        if (eligible.size <= limit) return eligible
+        val total = catalogDb.count()
+        if (total <= 0) return emptyList()
         val hotCount = (limit / 2).coerceAtLeast(2)
-        val ranked = eligible.sortedByDescending {
-            it.watchersCount * 10_000L + it.holdersCount * 2_000L + (it.updatedAtMs / 60_000L)
-        }
         val picked = LinkedHashMap<String, MeshVideoCard>(limit)
-        for (c in ranked.take(hotCount)) picked[c.infoHash] = c
-        val rest = ranked.drop(hotCount)
-        if (rest.isNotEmpty()) {
-            val need = (limit - picked.size).coerceAtLeast(0)
-            val start = (gossipDiverseCursor.getAndAdd(need.coerceAtLeast(1)) and 0x7fffffff) % rest.size
-            for (i in 0 until minOf(need, rest.size)) {
-                val c = rest[(start + i) % rest.size]
+        for (c in catalogDb.getHotCards(hotCount * 2)) {
+            if (isBlocked(c.infoHash)) continue
+            if (BuildConfig.PERSONAL && MediaMetadataParser.isNsfw(c.title)) continue
+            picked[c.infoHash] = c
+            if (picked.size >= hotCount) break
+        }
+        val need = (limit - picked.size).coerceAtLeast(0)
+        if (need > 0) {
+            val start = (gossipDiverseCursor.getAndAdd(need) and 0x7fffffff) % total
+            for (c in catalogDb.getRotatingSlice(start, need * 2)) {
+                if (c.infoHash in picked || isBlocked(c.infoHash)) continue
+                if (BuildConfig.PERSONAL && MediaMetadataParser.isNsfw(c.title)) continue
                 picked[c.infoHash] = c
+                if (picked.size >= limit) break
             }
         }
         return picked.values.toList()
@@ -2672,21 +2631,22 @@ class TorTubeMesh(context: Context) {
      * so 2-peer CGNAT swarms never get stuck repeating only the top 3 cards.
      */
     private fun pickWssRotatingCards(limit: Int): List<MeshVideoCard> {
-        val eligible = cardMap.values
-            .filter { (!BuildConfig.PERSONAL || !MediaMetadataParser.isNsfw(it.title)) && !isBlocked(it.infoHash) }
-            .sortedByDescending { it.watchersCount * 10_000L + it.holdersCount * 2_000L + (it.updatedAtMs / 60_000L) }
-        if (eligible.size <= limit) return eligible
+        val total = catalogDb.count()
+        if (total <= 0) return emptyList()
         val picked = LinkedHashMap<String, MeshVideoCard>(limit)
-        // Include 1 top live/trending card only if someone is actively watching it,
-        // and fill the rest with a rotating slice across the ENTIRE catalog.
-        val topLive = eligible.firstOrNull { it.watchersCount > 0 }
+        // Include 1 top live card only if someone is actively watching it,
+        // and fill the rest with a rotating slice across the ENTIRE SQLite catalog.
+        val topLive = catalogDb.getHotCards(4).firstOrNull {
+            it.watchersCount > 0 && !isBlocked(it.infoHash) && (!BuildConfig.PERSONAL || !MediaMetadataParser.isNsfw(it.title))
+        }
         if (topLive != null) picked[topLive.infoHash] = topLive
-        val pool = if (topLive != null) eligible.filter { it.infoHash != topLive.infoHash } else eligible
         val need = (limit - picked.size).coerceAtLeast(1)
-        val start = (wssCursor.getAndAdd(need) and 0x7fffffff) % pool.size
-        for (i in 0 until minOf(need, pool.size)) {
-            val c = pool[(start + i) % pool.size]
+        val start = (wssCursor.getAndAdd(need) and 0x7fffffff) % total
+        for (c in catalogDb.getRotatingSlice(start, need * 2)) {
+            if (c.infoHash in picked || isBlocked(c.infoHash)) continue
+            if (BuildConfig.PERSONAL && MediaMetadataParser.isNsfw(c.title)) continue
             picked[c.infoHash] = c
+            if (picked.size >= limit) break
         }
         return picked.values.toList()
     }
@@ -2885,11 +2845,8 @@ class TorTubeMesh(context: Context) {
             "pulse" -> {
                 val ih = obj["ih"]?.jsonPrimitive?.content ?: return
                 val count = recordWatcher(ih, remotePeerId, System.currentTimeMillis())
-                cardMap[ih]?.let { existing ->
-                    if (existing.watchersCount != count) {
-                        cardMap[ih] = existing.copy(watchersCount = count)
-                        emitCards()
-                    }
+                if (catalogDb.updateWatchers(ih, count)) {
+                    emitCards()
                 }
             }
             "stop" -> {
@@ -2897,11 +2854,8 @@ class TorTubeMesh(context: Context) {
                 val map = watchers[ih]
                 map?.remove(remotePeerId)
                 val remaining = map?.size ?: 0
-                cardMap[ih]?.let { existing ->
-                    if (existing.watchersCount != remaining) {
-                        cardMap[ih] = existing.copy(watchersCount = remaining)
-                        emitCards()
-                    }
+                if (catalogDb.updateWatchers(ih, remaining)) {
+                    emitCards()
                 }
             }
             "bye" -> {
@@ -3074,32 +3028,20 @@ class TorTubeMesh(context: Context) {
                 ts < holderCutoff || (pid != selfPeerId && pid != nodeIdHex && !verifiedPeers.containsKey(pid))
             }
         }
-        for ((ih, card) in cardMap) {
+        val activeHashes = catalogDb.getActivePresenceHashes()
+        for (ih in activeHashes) {
+            val card = catalogDb.get(ih) ?: continue
             val liveW = watchers[ih]?.size ?: 0
             val liveH = computeLiveHoldersCount(ih, card)
-            if (card.watchersCount != liveW || card.holdersCount != liveH) {
-                cardMap[ih] = card.copy(watchersCount = liveW, holdersCount = liveH)
+            if (catalogDb.updateWatchersAndHolders(ih, liveW, liveH)) {
                 cardsChanged = true
             }
         }
         if (enforceRelayBudget()) {
-            saveCatalogToDisk()
             cardsChanged = true
         }
         if (cardsChanged) emitCards()
         if (verifiedPeers.size != peersBefore || cardsChanged) updateStatus()
-    }
-
-    private fun refreshThumbFlags() {
-        var changed = false
-        for ((ih, card) in cardMap) {
-            val has = relayStore.hasThumb(ih)
-            if (card.hasHighResThumb != has) {
-                cardMap[ih] = card.copy(hasHighResThumb = has)
-                changed = true
-            }
-        }
-        if (changed) emitCards()
     }
 
     private fun emitCards() {
@@ -3112,8 +3054,7 @@ class TorTubeMesh(context: Context) {
     }
 
     private fun emitCardsNow() {
-        _cards.value = cardMap.values
-            .sortedWith(compareByDescending<MeshVideoCard> { it.watchersCount }.thenByDescending { it.updatedAtMs })
+        _cards.value = catalogDb.getUiFeedCards(recentLimit = 250)
     }
 
     private fun updateStatus() {
@@ -3143,7 +3084,7 @@ class TorTubeMesh(context: Context) {
             meshPeersCount = totalContributors,
             remotePeersCount = remote,
             dhtNodesCount = dhtNodes.size,
-            sharedCardsCount = cardMap.size,
+            sharedCardsCount = catalogDb.count(),
             hdThumbsCount = relayStore.thumbCount(),
             pinnedPiecesCount = relayStore.pinnedPiecesCount(),
             relayUsedBytes = relayStore.usedBytes(),
@@ -3222,38 +3163,30 @@ class TorTubeMesh(context: Context) {
     }
 
     private fun loadCatalogFromDisk() {
-        runCatching {
-            var loadedAny = false
-            relayStore.readCatalogLines { line ->
-                val obj = runCatching { json.parseToJsonElement(line).jsonObject }.getOrNull() ?: return@readCatalogLines
-                val card = parseCardJson(obj, fromDisk = true) ?: return@readCatalogLines
-                // Cached cards from disk start with 0 live watchers and only local holder (1 if held locally)
-                val initialHolders = if (card.isLocal || relayStore.hasThumb(card.infoHash)) 1 else 0
-                cardMap[card.infoHash] = card.copy(watchersCount = 0, holdersCount = initialHolders)
-                loadedAny = true
-            }
-            if (loadedAny) {
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                catalogDb.resetLiveWatchersOnBoot()
+                if (relayStore.hasLegacyCatalogFiles()) {
+                    val legacyCards = ArrayList<MeshVideoCard>(1024)
+                    relayStore.readCatalogLines { line ->
+                        val obj = runCatching { json.parseToJsonElement(line).jsonObject }.getOrNull() ?: return@readCatalogLines
+                        val card = parseCardJson(obj, fromDisk = true) ?: return@readCatalogLines
+                        val initialHolders = if (card.isLocal) 1 else 0
+                        legacyCards.add(card.copy(watchersCount = 0, holdersCount = initialHolders))
+                    }
+                    if (legacyCards.isNotEmpty()) {
+                        val imported = catalogDb.bulkImport(legacyCards)
+                        if (imported >= 0) {
+                            relayStore.deleteLegacyCatalogFiles()
+                            Log.i(TAG, "Migrated $imported cards from legacy catalog.jsonl.zst into SQLite FTS4")
+                        }
+                    } else {
+                        relayStore.deleteLegacyCatalogFiles()
+                    }
+                }
                 emitCardsNow()
                 updateStatus()
-            }
-        }
-    }
-
-    private fun saveCatalogToDisk() {
-        if (!catalogSaveScheduled.compareAndSet(false, true)) return
-        scope.launch(Dispatchers.IO) {
-            delay(5_000L)
-            catalogSaveScheduled.set(false)
-            writeCatalogToDiskNow()
-        }
-    }
-
-    private fun writeCatalogToDiskNow() {
-        runCatching {
-            val sorted = cardMap.values.sortedByDescending { it.updatedAtMs }
-            relayStore.writeCatalogLines(
-                sorted.asSequence().map { buildCardJson(it, type = "card", forDisk = true).toString() },
-            )
+            }.onFailure { Log.e(TAG, "loadCatalogFromDisk failed: ${it.message}", it) }
         }
     }
 

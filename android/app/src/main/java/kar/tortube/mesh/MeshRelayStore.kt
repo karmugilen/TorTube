@@ -33,6 +33,7 @@ class MeshRelayStore(
     val engineStartupRoot: File = File(File(context.filesDir, "webtorrent-rust"), ".startup")
     val compressedCatalogFile: File = File(rootDir, "catalog.jsonl.zst")
     val catalogFile: File = File(rootDir, "catalog.jsonl")
+    val catalogDbFile: File = File(rootDir, "catalog.db")
     private val legacyCatalogFile: File = File(context.filesDir, "tortube_mesh_catalog.jsonl")
     private val catalogWriteLock = Any()
 
@@ -57,8 +58,20 @@ class MeshRelayStore(
         runCatching { compressedCatalogFile.delete() }
         runCatching { catalogFile.delete() }
         runCatching { legacyCatalogFile.delete() }
+        runCatching { catalogDbFile.delete() }
+        runCatching { File("${catalogDbFile.absolutePath}-wal").delete() }
+        runCatching { File("${catalogDbFile.absolutePath}-shm").delete() }
         thumbsDir.listFiles()?.forEach { runCatching { it.delete() } }
         piecesDir.listFiles()?.forEach { runCatching { it.deleteRecursively() } }
+    }
+
+    fun hasLegacyCatalogFiles(): Boolean =
+        (compressedCatalogFile.exists() && compressedCatalogFile.length() > 0L) ||
+            (catalogFile.exists() && catalogFile.length() > 0L)
+
+    fun deleteLegacyCatalogFiles() {
+        runCatching { compressedCatalogFile.delete() }
+        runCatching { catalogFile.delete() }
     }
 
     /**
@@ -127,7 +140,12 @@ class MeshRelayStore(
     fun catalogBytesOnDisk(): Long {
         val zstBytes = if (compressedCatalogFile.exists()) compressedCatalogFile.length() else 0L
         val plainBytes = if (catalogFile.exists()) catalogFile.length() else 0L
-        return zstBytes + plainBytes
+        val dbBytes = if (catalogDbFile.exists()) catalogDbFile.length() else 0L
+        val walFile = File("${catalogDbFile.absolutePath}-wal")
+        val walBytes = if (walFile.exists()) walFile.length() else 0L
+        val shmFile = File("${catalogDbFile.absolutePath}-shm")
+        val shmBytes = if (shmFile.exists()) shmFile.length() else 0L
+        return zstBytes + plainBytes + dbBytes + walBytes + shmBytes
     }
 
     fun budgetMb(): Int = prefs.getInt(KEY_BUDGET_MB, DEFAULT_BUDGET_MB).coerceIn(MIN_BUDGET_MB, MAX_BUDGET_MB)
@@ -304,20 +322,21 @@ class MeshRelayStore(
      *   the catalog itself exceeds budget).
      */
     fun enforceBudget(
-        cards: Map<String, MeshVideoCard>,
+        catalogDb: MeshCatalogDb,
         selfPeerId: String = "",
     ): Set<String> {
         val limit = budgetBytes()
-        val pieceCap = (limit * 0.60).toLong() // Keep >=40% (~40 MB of 100 MB) free for ~1,000+ JXL thumbs & magnets
+        val pieceCap = (limit * 0.60).toLong()
         val evictedCardHashes = LinkedHashSet<String>()
+        val totalCards = catalogDb.count()
 
-        // 0. Sweep orphaned temp files and orphan thumbs/pieces not in catalog so 100 MB stays 100% useful
+        // 0. Sweep orphaned temp files and orphan thumbs/pieces not in catalog so budget stays 100% useful
         thumbsDir.listFiles()?.forEach { f ->
             if (f.name.endsWith(".tmp")) {
                 f.delete()
             } else if (f.name.endsWith(".jxl")) {
                 val hash = f.name.removeSuffix(".jxl")
-                if (cards.isNotEmpty() && !cards.containsKey(hash)) {
+                if (totalCards > 0 && !catalogDb.contains(hash)) {
                     f.delete()
                     bitmapCache.remove(hash)
                 }
@@ -327,7 +346,7 @@ class MeshRelayStore(
             if (dir.isDirectory) {
                 dir.listFiles()?.filter { it.name.endsWith(".tmp") }?.forEach { it.delete() }
                 val remaining = dir.listFiles()
-                if (remaining == null || remaining.isEmpty() || (cards.isNotEmpty() && !cards.containsKey(dir.name))) {
+                if (remaining == null || remaining.isEmpty() || (totalCards > 0 && !catalogDb.contains(dir.name))) {
                     dir.deleteRecursively()
                 }
             } else if (dir.name.endsWith(".tmp")) {
@@ -339,20 +358,19 @@ class MeshRelayStore(
         fun shardAffinityBonusMs(ih: String): Long {
             if (selfPeerId.length < 4 || ih.length < 4) return 0L
             val cardPrefix = ih.take(4).toIntOrNull(16) ?: return 0L
-            val xorDist = selfPrefix xor cardPrefix // 0..65535 (smaller = closer to this device's shard)
+            val xorDist = selfPrefix xor cardPrefix
             val closeness = (65535 - xorDist).toDouble() / 65535.0
-            // Up to +48h retention bonus for cards in this device's natural shard
             return (closeness * 48.0 * 3_600_000.0).toLong()
         }
 
         fun scoreHash(ih: String): Long {
-            val card = cards[ih] ?: return 0L
+            val card = catalogDb.get(ih) ?: return 0L
             val pop = (card.watchersCount * 4L + card.holdersCount * 2L) * 3_600_000L
             val localBonus = if (card.isLocal) 7L * 24L * 3_600_000L else 0L
             return card.updatedAtMs + pop + localBonus + shardAffinityBonusMs(ih)
         }
 
-        // 1a. Enforce 60% piece sub-cap so heavy video chunks never crowd out relayed magnets & JXL thumbnails
+        // 1a. Enforce 60% piece sub-cap so heavy video chunks never crowd out relayed magnets
         val pieceDirs = piecesDir.listFiles()?.filter { it.isDirectory }
             ?.sortedBy { scoreHash(it.name) }
             .orEmpty()
@@ -383,10 +401,9 @@ class MeshRelayStore(
 
         if (current <= target) return evictedCardHashes
 
-        // 2. Evict coldest HD thumbnails outside this device's shard (keep lightweight ~300B magnet card searchable!)
+        // 2. Evict any legacy thumbs if present
         val files = thumbsDir.listFiles()?.filter { it.name.endsWith(".jxl") }.orEmpty()
-        val scored = files.sortedBy { file -> scoreHash(file.name.removeSuffix(".jxl")) }
-        for (file in scored) {
+        for (file in files) {
             if (current <= target) break
             val hash = file.name.removeSuffix(".jxl")
             val len = file.length()
@@ -396,22 +413,17 @@ class MeshRelayStore(
             }
         }
 
-        // 3. Evict coldest cards from catalog when disk is still over budget (XOR shard-diverse in both public & personal)
-        if (current > limit && cards.size > 1) {
-            val catalogTarget = (limit * 0.95).toLong()
+        // 3. Evict coldest cards directly from SQLite catalog when disk is still over budget
+        val curCount = catalogDb.count()
+        if (current > limit && curCount > 1) {
+            val catalogTarget = (limit * 0.90).toLong()
             val bytesToFree = (current - catalogTarget).coerceAtLeast(1L)
             val catalogBytes = catalogBytesOnDisk().coerceAtLeast(1L)
-            val avgCardBytes = (catalogBytes / cards.size.coerceAtLeast(1)).coerceAtLeast(48L)
+            val avgCardBytes = (catalogBytes / curCount.coerceAtLeast(1)).coerceAtLeast(256L)
             val dropCount = ((bytesToFree + avgCardBytes - 1L) / avgCardBytes)
                 .toInt()
-                .coerceIn(1, (cards.size - 1).coerceAtLeast(1))
-            val oldestCards = cards.values
-                .filter { it.infoHash !in evictedCardHashes }
-                .sortedBy { scoreHash(it.infoHash) }
-                .take(dropCount)
-            for (card in oldestCards) {
-                evictedCardHashes.add(card.infoHash)
-            }
+                .coerceIn(1, (curCount - 1).coerceAtLeast(1))
+            evictedCardHashes.addAll(catalogDb.evictColdest(dropCount))
         }
         return evictedCardHashes
     }

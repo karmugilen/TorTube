@@ -1634,8 +1634,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                 if (BuildConfig.PERSONAL && value == null && backdropHash != null) {
                     val mesh = (application as WebtorApp).mesh
                     value = mesh.loadHighResThumb(backdropHash)
-                        ?: mesh.cards.value.firstOrNull { it.infoHash.equals(backdropHash, ignoreCase = true) }
-                            ?.decodePreviewThumbnail()
+                        ?: mesh.getCard(backdropHash)?.decodePreviewThumbnail()
                 }
             }
             AnimatedVisibility(

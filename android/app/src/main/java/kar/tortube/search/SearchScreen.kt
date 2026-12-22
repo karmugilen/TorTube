@@ -1564,7 +1564,7 @@ fun SearchResultCard(
     }
     val meshCard = remember(isP2p, magnetHash, mesh) {
         if (isP2p && magnetHash != null) {
-            mesh?.cards?.value?.firstOrNull { it.infoHash.equals(magnetHash, ignoreCase = true) }
+            mesh?.getCard(magnetHash)
         } else null
     }
     val qualityBadges = remember(meta, meshCard) {

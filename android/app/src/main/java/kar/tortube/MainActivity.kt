@@ -373,7 +373,7 @@ class MainActivity : ComponentActivity() {
                             kar.tortube.search.MediaMetadataParser.extractInfoHash(opening.source)
                         }
                         val meshCard = remember(hash) {
-                            hash?.let { h -> mesh.cards.value.firstOrNull { it.infoHash.equals(h, ignoreCase = true) } }
+                            hash?.let { h -> mesh.getCard(h) }
                         }
                         val resolvedTitle = remember(opening.title, meshCard) {
                             val candidate = opening.title.takeIf { it.isNotBlank() && it != "Starting video…" }
