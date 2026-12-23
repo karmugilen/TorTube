@@ -14,6 +14,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
@@ -58,7 +59,8 @@ class ThumbnailRepository(
     private val context: Context,
     private val engineHost: EngineHost? = null,
 ) {
-    private val cache = File(context.cacheDir, "video-previews").apply { mkdirs() }
+    private val cache = File(context.cacheDir, "video-previews")
+    private fun ensureCacheDir(): File = cache.apply { if (!exists()) mkdirs() }
     private val memory = object : LinkedHashMap<String, CachedPreview>(24, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedPreview>?) = size > 24
     }
@@ -66,6 +68,10 @@ class ThumbnailRepository(
     private val extractSlots = Semaphore(1)
     private val extractionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val inFlight = HashMap<String, Deferred<List<Bitmap>>>()
+
+    init {
+        extractionScope.launch { ensureCacheDir() }
+    }
 
     private val publicationLock = Any()
     private val activePreviews = ConcurrentHashMap<String, () -> Unit>()
@@ -262,10 +268,12 @@ class ThumbnailRepository(
             }
         }
         attemptHistory.keys.filter { it.startsWith(prefix) }.forEach { attemptHistory.remove(it) }
-        cache.listFiles()?.forEach { file ->
-            val name = file.name
-            if (removed.any { name.startsWith(it) } || name.startsWith(prefix)) {
-                runCatching { file.delete() }
+        extractionScope.launch {
+            cache.listFiles()?.forEach { file ->
+                val name = file.name
+                if (removed.any { name.startsWith(it) } || name.startsWith(prefix)) {
+                    runCatching { file.delete() }
+                }
             }
         }
     }
@@ -353,6 +361,8 @@ class ThumbnailRepository(
             val startMs = SystemClock.elapsedRealtime()
 
             val dataSource = object : MediaDataSource() {
+                private var scratch = ByteArray(0)
+
                 override fun getSize(): Long = if (video.length > 0L) video.length else -1L
 
                 override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
@@ -364,15 +374,21 @@ class ThumbnailRepository(
                     }
                     val toRead = minOf(size, 1024 * 1024)
                     if (toRead <= 0) return -1
-                    val temp = ByteArray(toRead)
-                    val read = host.readPreview(handle, position, toRead, temp)
+                    if (offset == 0 && buffer.size >= toRead) {
+                        val read = host.readPreview(handle, position, toRead, buffer)
+                        return if (read <= 0) -1 else read
+                    }
+                    if (scratch.size < toRead) {
+                        scratch = ByteArray(toRead)
+                    }
+                    val read = host.readPreview(handle, position, toRead, scratch)
                     if (read <= 0) return -1
-                    System.arraycopy(temp, 0, buffer, offset, read)
+                    System.arraycopy(scratch, 0, buffer, offset, read)
                     return read
                 }
 
                 override fun close() {
-                    // Closed in finally block
+                    scratch = ByteArray(0)
                 }
             }
 
@@ -408,11 +424,15 @@ class ThumbnailRepository(
     }
 
     private fun loadFramesFromDisk(key: String): List<Bitmap> {
+        val dir = ensureCacheDir()
         val frames = ArrayList<Bitmap>(3)
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
         for (i in 0 until 3) {
-            val file = File(cache, "$key-$i.jpg")
+            val file = File(dir, "$key-$i.jpg")
             if (file.exists() && file.length() > 0) {
-                val bmp = runCatching { BitmapFactory.decodeFile(file.path) }.getOrNull()
+                val bmp = runCatching { BitmapFactory.decodeFile(file.path, opts) }.getOrNull()
                 if (bmp != null) {
                     bmp.prepareToDraw()
                     frames.add(bmp)
@@ -423,6 +443,7 @@ class ThumbnailRepository(
     }
 
     private fun persistFramesAtomically(key: String, frames: List<Bitmap>, complete: Boolean): Boolean {
+        ensureCacheDir()
         val limit = frames.size.coerceAtMost(3)
         var allWritten = true
         for (i in 0 until limit) {
@@ -732,7 +753,7 @@ class ThumbnailRepository(
         val facts = MediaFacts(durationMs, width, height, offsetUs)
         if (!facts.isValid()) return@synchronized
 
-        val file = File(cache, "$key.facts")
+        val file = File(ensureCacheDir(), "$key.facts")
         val tmp = File(cache, "$key.facts.tmp")
         runCatching {
             tmp.writeText("${facts.durationMs},${facts.width},${facts.height},${facts.successfulOffsetUs},${facts.schemaVersion}")
@@ -760,8 +781,12 @@ class ThumbnailRepository(
 
     private fun trimCache() {
         val limit = 50L * 1024 * 1024
-        var total = cache.listFiles()?.sumOf { it.length() } ?: return
-        cache.listFiles()?.sortedBy { it.lastModified() }?.forEach { file ->
+        val files = cache.listFiles() ?: return
+        var total = 0L
+        for (f in files) total += f.length()
+        if (total <= limit) return
+        files.sortBy { it.lastModified() }
+        for (file in files) {
             if (total <= limit) return
             total -= file.length()
             file.delete()

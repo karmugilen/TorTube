@@ -17,6 +17,8 @@ import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Persistent P2P Relay Storage (default 100 MB) that turns every TorTube device into a strong
@@ -27,23 +29,32 @@ class MeshRelayStore(
     context: Context,
     private val prefs: SharedPreferences,
 ) {
-    val rootDir: File = File(context.filesDir, "tortube_mesh_store").apply { mkdirs() }
-    val thumbsDir: File = File(rootDir, "thumbs").apply { mkdirs() }
-    val piecesDir: File = File(rootDir, "pieces").apply { mkdirs() }
+    val rootDir: File = File(context.filesDir, "tortube_mesh_store")
+    val thumbsDir: File = File(rootDir, "thumbs")
+    val piecesDir: File = File(rootDir, "pieces")
     val engineStartupRoot: File = File(File(context.filesDir, "webtorrent-rust"), ".startup")
     val compressedCatalogFile: File = File(rootDir, "catalog.jsonl.zst")
     val catalogFile: File = File(rootDir, "catalog.jsonl")
     val catalogDbFile: File = File(rootDir, "catalog.db")
     private val legacyCatalogFile: File = File(context.filesDir, "tortube_mesh_catalog.jsonl")
     private val catalogWriteLock = Any()
+    private val initialized = AtomicBoolean(false)
+    private val pinnedIndexCache = ConcurrentHashMap<String, List<Int>>()
+    @Volatile private var pieceStatsDirty = true
+    @Volatile private var cachedPieceCount = 0
+    @Volatile private var cachedPieceBytes = 0L
 
     // In-memory LRU of decoded HD JXL Bitmaps (up to 24 MB) for silky-smooth scrolling
     private val bitmapCache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1)
     }
 
-    init {
-        // Purge old v1 mesh store on first run after protocol v2 migration
+    /** Runs directory setup & one-time schema migration off the main thread. */
+    fun initializeOnIo() {
+        if (!initialized.compareAndSet(false, true)) return
+        rootDir.mkdirs()
+        thumbsDir.mkdirs()
+        piecesDir.mkdirs()
         if (prefs.getInt(KEY_STORE_SCHEMA_VERSION, 1) < CURRENT_STORE_SCHEMA_VERSION) {
             purgeAll()
             prefs.edit().putInt(KEY_STORE_SCHEMA_VERSION, CURRENT_STORE_SCHEMA_VERSION).apply()
@@ -53,8 +64,33 @@ class MeshRelayStore(
         }
     }
 
+    private fun invalidatePieceCaches(infoHash: String? = null) {
+        if (infoHash != null) pinnedIndexCache.remove(sanitize(infoHash)) else pinnedIndexCache.clear()
+        pieceStatsDirty = true
+    }
+
+    private fun refreshPieceStatsIfNeeded() {
+        if (!pieceStatsDirty) return
+        var count = 0
+        var bytes = 0L
+        piecesDir.listFiles()?.forEach { dir ->
+            if (dir.isDirectory) {
+                dir.listFiles()?.forEach { f ->
+                    bytes += f.length()
+                    if (f.name.endsWith(".piece")) count++
+                }
+            } else {
+                bytes += dir.length()
+            }
+        }
+        cachedPieceCount = count
+        cachedPieceBytes = bytes
+        pieceStatsDirty = false
+    }
+
     fun purgeAll() {
         bitmapCache.evictAll()
+        invalidatePieceCaches()
         runCatching { compressedCatalogFile.delete() }
         runCatching { catalogFile.delete() }
         runCatching { legacyCatalogFile.delete() }
@@ -171,31 +207,36 @@ class MeshRelayStore(
     fun saveThumb(infoHash: String, bytes: ByteArray): Boolean = false
 
     fun usedBytes(): Long {
-        val catBytes = catalogBytesOnDisk()
-        val thumbBytes = thumbsDir.listFiles()?.sumOf { it.length() } ?: 0L
-        val pieceBytes = piecesDir.listFiles()?.sumOf { dir ->
-            if (dir.isDirectory) dir.listFiles()?.sumOf { it.length() } ?: 0L else dir.length()
-        } ?: 0L
-        return catBytes + thumbBytes + pieceBytes
+        refreshPieceStatsIfNeeded()
+        return catalogBytesOnDisk() + cachedPieceBytes
     }
 
-    fun thumbCount(): Int = thumbsDir.listFiles()?.count { it.name.endsWith(".jxl") } ?: 0
+    fun thumbCount(): Int = 0
 
-    fun pinnedPiecesCount(): Int = piecesDir.listFiles()?.sumOf { dir ->
-        if (dir.isDirectory) dir.listFiles()?.count { it.name.endsWith(".piece") } ?: 0 else 0
-    } ?: 0
+    fun pinnedPiecesCount(): Int {
+        refreshPieceStatsIfNeeded()
+        return cachedPieceCount
+    }
 
     fun pinnedPieceIndices(infoHash: String): List<Int> {
-        val dir = File(piecesDir, sanitize(infoHash))
-        if (!dir.isDirectory) return emptyList()
-        return dir.listFiles()
-            ?.mapNotNull { f ->
-                if (f.isFile && f.length() > 0L && f.name.endsWith(".piece")) {
-                    f.name.removeSuffix(".piece").toIntOrNull()
-                } else null
-            }
-            ?.sorted()
-            .orEmpty()
+        val safeHash = sanitize(infoHash)
+        if (safeHash.isEmpty()) return emptyList()
+        pinnedIndexCache[safeHash]?.let { return it }
+        val dir = File(piecesDir, safeHash)
+        val indices = if (!dir.isDirectory) {
+            emptyList()
+        } else {
+            dir.listFiles()
+                ?.mapNotNull { f ->
+                    if (f.isFile && f.length() > 0L && f.name.endsWith(".piece")) {
+                        f.name.removeSuffix(".piece").toIntOrNull()
+                    } else null
+                }
+                ?.sorted()
+                .orEmpty()
+        }
+        pinnedIndexCache[safeHash] = indices
+        return indices
     }
 
     fun readPinnedPiece(infoHash: String, pieceIndex: Int): ByteArray? {
@@ -224,6 +265,7 @@ class MeshRelayStore(
             if (!engineFile.exists()) {
                 runCatching { target.copyTo(engineFile, overwrite = false) }
             }
+            invalidatePieceCaches(safeHash)
             true
         }.getOrDefault(false)
     }
@@ -266,6 +308,7 @@ class MeshRelayStore(
                 totalForTorrent += src.length()
             }
         }
+        invalidatePieceCaches(safeHash)
         return pinnedPieceIndices(safeHash)
     }
 
@@ -303,6 +346,7 @@ class MeshRelayStore(
         if (safeHash.length != 40) return
         runCatching { File(piecesDir, safeHash).takeIf { it.exists() }?.deleteRecursively() }
         runCatching { File(engineStartupRoot, safeHash).takeIf { it.exists() }?.deleteRecursively() }
+        invalidatePieceCaches(safeHash)
     }
 
     /**
@@ -329,6 +373,7 @@ class MeshRelayStore(
         val pieceCap = (limit * 0.60).toLong()
         val evictedCardHashes = LinkedHashSet<String>()
         val totalCards = catalogDb.count()
+        invalidatePieceCaches()
 
         // 0. Sweep orphaned temp files and orphan thumbs/pieces not in catalog so budget stays 100% useful
         thumbsDir.listFiles()?.forEach { f ->
@@ -413,18 +458,26 @@ class MeshRelayStore(
             }
         }
 
-        // 3. Evict coldest cards directly from SQLite catalog when disk is still over budget
+        // 3. Evict coldest cards directly from SQLite catalog when LIVE catalog bytes exceed budget.
+        // Using liveDataBytes() = (page_count - freelist_count) * page_size ensures an un-reclaimed
+        // freelist can never trigger a repeat self-wipe eviction loop.
         val curCount = catalogDb.count()
-        if (current > limit && curCount > 1) {
+        val liveCatalogBytes = catalogDb.liveDataBytes().takeIf { it > 0L } ?: catalogBytesOnDisk()
+        refreshPieceStatsIfNeeded()
+        val effectiveCurrent = liveCatalogBytes + cachedPieceBytes
+        if (effectiveCurrent > limit && curCount > 1) {
             val catalogTarget = (limit * 0.90).toLong()
-            val bytesToFree = (current - catalogTarget).coerceAtLeast(1L)
-            val catalogBytes = catalogBytesOnDisk().coerceAtLeast(1L)
+            val bytesToFree = (effectiveCurrent - catalogTarget).coerceAtLeast(1L)
+            val catalogBytes = liveCatalogBytes.coerceAtLeast(1L)
             val avgCardBytes = (catalogBytes / curCount.coerceAtLeast(1)).coerceAtLeast(256L)
             val dropCount = ((bytesToFree + avgCardBytes - 1L) / avgCardBytes)
                 .toInt()
                 .coerceIn(1, (curCount - 1).coerceAtLeast(1))
             val selfPrefix = MeshHashMath.prefix32(selfPeerId)
             evictedCardHashes.addAll(catalogDb.evictColdest(dropCount, selfPrefix))
+        } else if (current > limit) {
+            // Raw file size is over budget only because of freelist/WAL pages — reclaim without deleting rows.
+            catalogDb.reclaimDiskSpace()
         }
         return evictedCardHashes
     }

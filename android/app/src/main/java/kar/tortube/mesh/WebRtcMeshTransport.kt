@@ -42,7 +42,7 @@ class WebRtcMeshTransport(
     private val onSyncDigest: (remotePeerId: String, payload: ByteArray) -> Unit = { _, _ -> },
     private val onBloomOffer: (remotePeerId: String, payload: ByteArray) -> Unit = { _, _ -> },
     private val onDeltaChunk: (remotePeerId: String, compressedPayload: ByteArray) -> Unit = { _, _ -> },
-    private val onDeltaEnd: (remotePeerId: String) -> Unit = {},
+    private val onDeltaEnd: (remotePeerId: String, status: Byte) -> Unit = { _, _ -> },
 ) {
     private data class RtcPeer(
         val remotePeerId: String,
@@ -54,8 +54,28 @@ class WebRtcMeshTransport(
 
     private val initialized = AtomicBoolean(false)
     @Volatile private var factory: PeerConnectionFactory? = null
+    @Volatile private var lowPowerMode: Boolean = false
     private val peers = ConcurrentHashMap<String, RtcPeer>()
     private val lastOfferAttemptAt = ConcurrentHashMap<String, Long>()
+
+    private fun maxPeers(): Int = if (lowPowerMode) MAX_RTC_PEERS_BG else MAX_RTC_PEERS
+
+    /**
+     * In background mode, cap active WebRTC DataChannels to 4 so ICE keepalives
+     * don't hold the cellular radio awake across 16 simultaneous sockets.
+     */
+    fun setLowPowerMode(lowPower: Boolean) {
+        if (lowPowerMode == lowPower) return
+        lowPowerMode = lowPower
+        if (lowPower && peers.size > MAX_RTC_PEERS_BG) {
+            val excess = peers.entries
+                .sortedBy { it.value.dc?.state() == DataChannel.State.OPEN }
+                .take(peers.size - MAX_RTC_PEERS_BG)
+            for ((pid, _) in excess) {
+                closePeer(pid)
+            }
+        }
+    }
 
     private val iceServers = listOf(
         PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
@@ -107,7 +127,7 @@ class WebRtcMeshTransport(
             if (System.currentTimeMillis() - existing.createdAtMs < 15_000L) return
             closePeer(remotePeerId)
         }
-        if (peers.size >= MAX_RTC_PEERS) return
+        if (peers.size >= maxPeers()) return
         val now = System.currentTimeMillis()
         val prevAttempt = lastOfferAttemptAt[remotePeerId] ?: 0L
         if (now - prevAttempt < 25_000L) return
@@ -125,16 +145,18 @@ class WebRtcMeshTransport(
             attachDataChannel(remotePeerId, dc, peer)
 
             val sdp = createSessionDescription(peer.pc, isOffer = true) ?: run {
-                closePeer(remotePeerId)
+                closePeerInternal(remotePeerId, peer)
                 return@launch
             }
+            if (peers[remotePeerId] !== peer) return@launch
             if (!setLocalDescription(peer.pc, sdp)) {
-                closePeer(remotePeerId)
+                closePeerInternal(remotePeerId, peer)
                 return@launch
             }
             // Wait up to 2.5s for STUN ICE candidates so we send ONE complete self-contained SDP
             withTimeoutOrNull(ICE_GATHER_TIMEOUT_MS) { peer.iceComplete.await() }
-            val fullSdp = peer.pc.localDescription?.description ?: sdp.description
+            if (peers[remotePeerId] !== peer) return@launch
+            val fullSdp = runCatching { peer.pc.localDescription?.description }.getOrNull() ?: sdp.description
             if (fullSdp.isNotBlank() && fullSdp.length <= 10_000) {
                 Log.d(TAG, "Sending WebRTC Offer to ${remotePeerId.take(8)} (${fullSdp.length}B)")
                 onSendSignal(remotePeerId, "rtc_o", fullSdp, null, null, null)
@@ -152,30 +174,31 @@ class WebRtcMeshTransport(
     ) {
         if (remotePeerId.length < 8 || remoteSdp.isBlank()) return
         if (isPeerOpen(remotePeerId)) return
-        if (peers.size >= MAX_RTC_PEERS && !peers.containsKey(remotePeerId)) return
+        if (peers.size >= maxPeers() && !peers.containsKey(remotePeerId)) return
 
         scope.launch(Dispatchers.IO) {
-            closePeer(remotePeerId)
             val f = ensureFactory() ?: return@launch
             val peer = createPeerConnection(f, remotePeerId) ?: return@launch
             val okRemote = setRemoteDescription(
                 peer.pc,
                 SessionDescription(SessionDescription.Type.OFFER, remoteSdp),
             )
-            if (!okRemote) {
-                closePeer(remotePeerId)
+            if (!okRemote || peers[remotePeerId] !== peer) {
+                closePeerInternal(remotePeerId, peer)
                 return@launch
             }
             val answer = createSessionDescription(peer.pc, isOffer = false) ?: run {
-                closePeer(remotePeerId)
+                closePeerInternal(remotePeerId, peer)
                 return@launch
             }
+            if (peers[remotePeerId] !== peer) return@launch
             if (!setLocalDescription(peer.pc, answer)) {
-                closePeer(remotePeerId)
+                closePeerInternal(remotePeerId, peer)
                 return@launch
             }
             withTimeoutOrNull(ICE_GATHER_TIMEOUT_MS) { peer.iceComplete.await() }
-            val fullSdp = peer.pc.localDescription?.description ?: answer.description
+            if (peers[remotePeerId] !== peer) return@launch
+            val fullSdp = runCatching { peer.pc.localDescription?.description }.getOrNull() ?: answer.description
             if (fullSdp.isNotBlank() && fullSdp.length <= 10_000) {
                 Log.d(TAG, "Sending WebRTC Answer to ${remotePeerId.take(8)} (${fullSdp.length}B)")
                 onSendSignal(remotePeerId, "rtc_a", fullSdp, relayUrl, fromWssPeerId, offerId)
@@ -294,12 +317,13 @@ class WebRtcMeshTransport(
         return runCatching { dc.send(DataChannel.Buffer(buf, true)) }.getOrDefault(false)
     }
 
-    /** Sends an explicit EOF marker (`0x06`) when a delta stream finishes so the receiver releases its sync lock. */
-    fun sendDeltaEnd(remotePeerId: String): Boolean {
+    /** Sends an explicit EOF marker (`0x06` + status byte) when a delta stream finishes so the receiver releases its sync lock. */
+    fun sendDeltaEnd(remotePeerId: String, status: Byte = DELTA_END_COMPLETE): Boolean {
         val dc = peers[remotePeerId]?.dc ?: return false
         if (dc.state() != DataChannel.State.OPEN) return false
-        val buf = ByteBuffer.allocate(1)
+        val buf = ByteBuffer.allocate(2)
         buf.put(BIN_DELTA_END)
+        buf.put(status)
         buf.flip()
         return runCatching { dc.send(DataChannel.Buffer(buf, true)) }.getOrDefault(false)
     }
@@ -308,15 +332,26 @@ class WebRtcMeshTransport(
         closePeerInternal(remotePeerId, expectedPeer = null)
     }
 
+    private fun disposePeerResources(peer: RtcPeer) {
+        // Dispose off WebRTC's native signaling/observer thread to avoid native deadlock.
+        scope.launch(Dispatchers.IO) {
+            val dc = peer.dc
+            peer.dc = null
+            runCatching { dc?.unregisterObserver() }
+            runCatching { dc?.close() }
+            runCatching { dc?.dispose() }
+            runCatching { peer.pc.close() }
+            runCatching { peer.pc.dispose() }
+        }
+    }
+
     private fun closePeerInternal(remotePeerId: String, expectedPeer: RtcPeer?) {
         val removed = if (expectedPeer != null) {
             if (peers.remove(remotePeerId, expectedPeer)) expectedPeer else null
         } else {
             peers.remove(remotePeerId)
         } ?: return
-        runCatching { removed.dc?.unregisterObserver() }
-        runCatching { removed.dc?.close() }
-        runCatching { removed.pc.close() }
+        disposePeerResources(removed)
         onChannelClosed(remotePeerId)
     }
 
@@ -333,6 +368,14 @@ class WebRtcMeshTransport(
                 closePeer(pid)
             }
         }
+        lastOfferAttemptAt.entries.removeIf { now - it.value > 120_000L }
+    }
+
+    fun closeAllPeers() {
+        for (pid in peers.keys.toList()) {
+            closePeer(pid)
+        }
+        lastOfferAttemptAt.clear()
     }
 
     fun shutdown() {
@@ -347,6 +390,7 @@ class WebRtcMeshTransport(
         val config = PeerConnection.RTCConfiguration(iceServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+            stableWritableConnectionPingIntervalMs = if (lowPowerMode) 15_000 else 5_000
         }
         var holder: RtcPeer? = null
         val iceComplete = CompletableDeferred<Unit>()
@@ -382,7 +426,10 @@ class WebRtcMeshTransport(
         ) ?: return null
         val rtcPeer = RtcPeer(remotePeerId, pc, iceComplete = iceComplete)
         holder = rtcPeer
-        peers[remotePeerId] = rtcPeer
+        val prev = peers.put(remotePeerId, rtcPeer)
+        if (prev != null && prev !== rtcPeer) {
+            disposePeerResources(prev)
+        }
         return rtcPeer
     }
 
@@ -434,7 +481,8 @@ class WebRtcMeshTransport(
                             return
                         }
                         BIN_DELTA_END -> {
-                            scope.launch(Dispatchers.IO) { onDeltaEnd(remotePeerId) }
+                            val status = if (bytes.size >= 2) bytes[1] else DELTA_END_COMPLETE
+                            scope.launch(Dispatchers.IO) { onDeltaEnd(remotePeerId, status) }
                             return
                         }
                     }
@@ -504,6 +552,7 @@ class WebRtcMeshTransport(
         private const val TAG = "WebRtcMesh"
         private const val CHANNEL_LABEL = "tortube-mesh"
         private const val MAX_RTC_PEERS = 16
+        private const val MAX_RTC_PEERS_BG = 4
         private const val ICE_GATHER_TIMEOUT_MS = 2_500L
         private const val MAX_BUFFERED_BYTES = 1_048_576L // 1 MB SCTP send buffer cap
         private const val BIN_THUMB_REQ: Byte = 0x01
@@ -512,5 +561,8 @@ class WebRtcMeshTransport(
         private const val BIN_DELTA_CHUNK: Byte = 0x04
         private const val BIN_SYNC_DIGEST: Byte = 0x05
         private const val BIN_DELTA_END: Byte = 0x06
+        const val DELTA_END_COMPLETE: Byte = 0x00
+        const val DELTA_END_PARTIAL: Byte = 0x01
+        const val DELTA_END_REFUSED: Byte = 0x02
     }
 }

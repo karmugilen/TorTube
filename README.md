@@ -112,9 +112,9 @@
       ┌───────────────────────┴────────┐        ┌────────┴───────────────────────┐
       │          Phone A               │        │          Phone B               │
       │  + Add to Mesh / Plays video   │◄══════►│  Direct encrypted WebRTC       │
-      │                                │ Gossip │  DataChannel (text cards only) │
-      │  Local catalog.jsonl.zst       │  +     │                                │
-      │  (zstd · ≤100 MB · ~200k cards)│ Search │  Local catalog.jsonl.zst       │
+      │                                │ Bloom  │  DataChannel (text cards only) │
+      │  Local catalog.db (SQLite FTS4)│ + Zstd │                                │
+      │  (≤100 MB · ~200k cards)       │  Sync  │  Local catalog.db (SQLite FTS4)│
       └───────────────▲────────────────┘        └────────────────▲───────────────┘
                       │                                          │
                       │         Direct WebRTC / LAN / DHT        │
@@ -123,7 +123,7 @@
                            ┌──────────────────────────────┐
                            │          Phone C             │
                            │  Searches "big buck bunny"   │
-                           │  1. Instant local zstd hit   │
+                           │  1. Instant local FTS4 hit   │
                            │  2. Parallel peer search     │
                            │  3. Dedupe by infoHash,      │
                            │     keep peak seed count     │
@@ -131,9 +131,9 @@
                            └──────────────────────────────┘
 ```
 
-- **Zero central catalog:** WSS trackers only pass WebRTC handshake signals. Every card (title, magnet, probed resolution/codec/audio/subs, peak seeds) lives on peers' devices in a `zstd`-compressed `catalog.jsonl.zst` (~8× compression).
+- **Zero central catalog:** WSS trackers only pass WebRTC handshake signals. Every card (title, magnet, probed resolution/codec/audio/subs, peak seeds) lives on peers' devices in an on-disk SQLite FTS4 catalog (`catalog.db`) synced over WebRTC using 20-byte digests and Bloom + Zstd deltas.
 - **Self-sustaining gossip:** Adding a torrent (`+ Add to Mesh`) or playing a video gossips its card to online peers, so it stays searchable even after the original device goes offline.
-- **Distributed resilience:** Every phone caches up to **100 MB** locally; once full, eviction keeps overlapping slices across peers so the collective mesh holds far more than any single device.
+- **Distributed resilience:** Every phone caches up to **100 MB** locally; once full, XOR-sharded eviction keeps overlapping slices across peers so the collective mesh holds far more than any single device.
 
 More detail: [Direct Play](docs/DIRECT_PLAY.md) · [Signing](docs/SIGNING.md) · [Privacy](PRIVACY.md)
 

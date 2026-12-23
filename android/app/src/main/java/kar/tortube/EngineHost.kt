@@ -26,11 +26,12 @@ class EngineHost(private val context: Context) : EngineTransport {
 
     fun start() {
         if (!started.compareAndSet(false, true)) return
-        val maxPeers = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
-            .getInt("maxPeers", Policy.settings.maxPeers.default)
-            .coerceIn(Policy.settings.maxPeers.min, Policy.settings.maxPeers.max)
         Thread({
             try {
+                ensureLibraryLoaded()
+                val maxPeers = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+                    .getInt("maxPeers", Policy.settings.maxPeers.default)
+                    .coerceIn(Policy.settings.maxPeers.min, Policy.settings.maxPeers.max)
                 check(downloadDir().mkdirs() || downloadDir().isDirectory) { "Could not create engine storage" }
                 // Start the engine before the optional ~8MB GeoIP copy so a
                 // cold start is not blocked on asset I/O.
@@ -93,9 +94,12 @@ class EngineHost(private val context: Context) : EngineTransport {
 
     companion object {
         const val TAG = "webtor-engine"
+        private val libLoaded = AtomicBoolean(false)
 
-        init {
-            System.loadLibrary("engine")
+        fun ensureLibraryLoaded() {
+            if (libLoaded.compareAndSet(false, true)) {
+                System.loadLibrary("engine")
+            }
         }
     }
 }

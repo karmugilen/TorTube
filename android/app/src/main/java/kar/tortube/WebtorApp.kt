@@ -12,11 +12,17 @@ import java.util.concurrent.atomic.AtomicInteger
 import kar.tortube.core.EngineClient
 import android.net.ConnectivityManager
 import android.util.Log
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.graphics.drawable.toBitmap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 class WebtorApp : Application() {
@@ -34,6 +40,9 @@ class WebtorApp : Application() {
     lateinit var mesh: kar.tortube.mesh.TorTubeMesh
         private set
     val searchEngine: kar.tortube.search.SearchEngine by lazy { kar.tortube.search.SearchEngine(this) }
+
+    private val _appIcon = MutableStateFlow<ImageBitmap?>(null)
+    val appIcon: StateFlow<ImageBitmap?> = _appIcon.asStateFlow()
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -104,6 +113,7 @@ class WebtorApp : Application() {
                 if (count == 1 || mesh.isPresencePaused()) {
                     backgroundOfflineJob?.cancel()
                     backgroundOfflineJob = null
+                    mesh.setAppForeground(true)
                     mesh.setForegroundPresence(true)
                 }
             }
@@ -115,6 +125,7 @@ class WebtorApp : Application() {
                         // Wait 6s so screen rotations or MainActivity <-> PlayerActivity switches never flap
                         delay(6_000)
                         if (startedActivities.get() <= 0) {
+                            mesh.setAppForeground(false)
                             mesh.setForegroundPresence(false)
                         }
                     }
@@ -128,6 +139,11 @@ class WebtorApp : Application() {
             }
         })
         appScope.launch {
+            // Pre-warm app icon & search engine off the main thread so first tab switch is instant
+            runCatching {
+                _appIcon.value = packageManager.getApplicationIcon(packageName).toBitmap(96, 96).asImageBitmap()
+            }
+            runCatching { searchEngine }
             if (engine.awaitReady()) {
                 runCatching {
                     val port = engineClient.stats().listenPort
@@ -136,7 +152,12 @@ class WebtorApp : Application() {
             }
         }
         val cm = getSystemService(ConnectivityManager::class.java)
-        networkMonitor = NetworkMonitor(cm, session::updateNetworkState)
+        networkMonitor = NetworkMonitor(cm) { snapshot ->
+            session.updateNetworkState(snapshot)
+            if (::mesh.isInitialized) {
+                mesh.onNetworkChanged(snapshot)
+            }
+        }
         runCatching { networkMonitor!!.start() }
             .onFailure { Log.e(EngineHost.TAG, "Could not monitor network changes", it) }
     }

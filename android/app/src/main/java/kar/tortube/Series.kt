@@ -71,6 +71,48 @@ fun seriesResumeIndex(entry: DownloadEntry): Int? =
     seriesContinueIndex(entry) ?: entry.resumeFile()?.index ?: pickPlayIndex(entry)
 
 /**
+ * Parses `(normalizedShowTitle, season, episode)` from a file or torrent name like
+ * `Show.Name.S01E03.1080p.mkv` or `Show Name 1x03`. Returns null if no episode marker exists.
+ */
+fun parseSeriesEpisode(name: String): Triple<String, Int, Int>? {
+    val base = name.substringAfterLast('/')
+    val stem = if (base.isVideoName()) base.substringBeforeLast('.') else base
+    val spaced = stem.replace(Regex("[._]+"), " ")
+        .replace(Regex("""^\s*\[[^\]]*]\s*"""), "")
+        .trim()
+    seasonEpisode.find(spaced)?.let { m ->
+        val show = tidy(spaced.substring(0, m.range.first)).lowercase(java.util.Locale.ROOT)
+        val s = m.groupValues[1].toIntOrNull() ?: return null
+        val e = (m.groupValues[3].takeIf { it.isNotEmpty() } ?: m.groupValues[2]).toIntOrNull() ?: return null
+        if (show.length >= 2) return Triple(show, s, e)
+    }
+    crossEpisode.find(spaced)?.let { m ->
+        val show = tidy(spaced.substring(0, m.range.first)).lowercase(java.util.Locale.ROOT)
+        val s = m.groupValues[1].toIntOrNull() ?: return null
+        val e = m.groupValues[2].toIntOrNull() ?: return null
+        if (show.length >= 2) return Triple(show, s, e)
+    }
+    return null
+}
+
+/**
+ * Cross-torrent series continuity: when a single-episode torrent finishes (`S01E03`),
+ * finds the next episode (`S01E04`) if it is already in the user's Library.
+ */
+fun findNextEpisodeInLibrary(current: DownloadEntry, playingFileName: String?, library: List<DownloadEntry>): DownloadEntry? {
+    val (show, season, episode) = parseSeriesEpisode(playingFileName.orEmpty())
+        ?: parseSeriesEpisode(current.title)
+        ?: return null
+    val nextEp = episode + 1
+    return library.firstOrNull { candidate ->
+        if (candidate.key == current.key || candidate.isDeleting) return@firstOrNull false
+        val parsed = parseSeriesEpisode(candidate.title)
+            ?: candidate.files.firstOrNull { it.name.isVideoName() && !isExtraVideo(it.path) }?.let { parseSeriesEpisode(it.name) }
+        parsed != null && parsed.first == show && parsed.second == season && parsed.third == nextEp
+    }
+}
+
+/**
  * Audio and subtitle choice, kept per torrent so the next episode (and the next time the
  * torrent is opened) uses the same language and track. Subtitles "Off" is kept as well.
  */

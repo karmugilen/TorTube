@@ -59,6 +59,7 @@ class MeshRelayService : Service() {
     // Android 15+ allows dataSync foreground services 6 hours in the background per 24h.
     // Stop cleanly on timeout so the OS doesn't kill the process; next app open resumes it.
     override fun onTimeout(startId: Int, fgsType: Int) {
+        (applicationContext as? WebtorApp)?.mesh?.onRelayServiceTimeout()
         stopSelf()
     }
 

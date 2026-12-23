@@ -774,9 +774,7 @@ class LibrarySession(
     private suspend fun applySeedingSettings(force: Boolean = false) {
         if (!_ui.value.engineReady) return
         val state = _ui.value
-        val battery = app.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
-        val batteryStatus = battery?.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1)
-        val charging = batteryStatus == android.os.BatteryManager.BATTERY_STATUS_CHARGING || batteryStatus == android.os.BatteryManager.BATTERY_STATUS_FULL
+        val charging = batteryCharging
         val playing = (app as? WebtorApp)?.playbackLeases?.activeKeys().orEmpty().isNotEmpty()
         val allowed = state.networkAllowed && networkSnapshot.connected && (!state.seedWiFiOnly || networkSnapshot.wifi) && (!state.seedChargingOnly || charging) && !playing
         val signature = "${state.seedingEnabled}:$allowed:${state.seedRatioMilli}:${state.seedTimeMinutes}:${state.seedUploadKiB}"
@@ -1706,9 +1704,14 @@ class LibrarySession(
      * peers are already connected when an episode is played.
      */
     private fun warmDirectPlay(key: String) {
-        fun eligible(entry: DownloadEntry?) = entry != null && entry.directPlay && entry.engineId == null &&
-            !entry.isDeleting && !serviceSuppressed && !shutdownInProgress() && payloadAllowed()
-        if (!eligible(_ui.value.library.find { it.key == key })) return
+        val entry = _ui.value.library.find { it.key == key }
+        // Predictive Instant-Start: restore/request pinned head & tail pieces before user taps Play
+        entry?.source?.takeIf { it.startsWith("magnet:", ignoreCase = true) }?.let {
+            (app.applicationContext as? WebtorApp)?.mesh?.prewarmMagnet(it)
+        }
+        fun eligible(e: DownloadEntry?) = e != null && e.directPlay && e.engineId == null &&
+            !e.isDeleting && !serviceSuppressed && !shutdownInProgress() && payloadAllowed()
+        if (!eligible(entry)) return
         scope.launchCommand {
             val current = _ui.value.library.find { it.key == key }
             if (!eligible(current)) return@launchCommand
@@ -2838,10 +2841,15 @@ class LibrarySession(
         val lease = (app as? WebtorApp)?.httpPlaybackLease ?: return
         val idle = ExternalPlaybackIdle()
         while (!isShuttingDown.get()) {
-            delay(EXTERNAL_PLAYBACK_POLL_MS)
             val active = lease.active()
-            if (active == null) { idle.reset(); continue }
-            val (uri, key) = active
+            if (active == null) {
+                idle.reset()
+                delay(30_000L)
+                continue
+            }
+            delay(EXTERNAL_PLAYBACK_POLL_MS)
+            val current = lease.active() ?: continue
+            val (uri, key) = current
             val id = _ui.value.library.find { it.key == key }?.engineId
             val readers = if (id == null) null else try {
                 withContext(io) { client.torrent(id) }.playbackReaders
@@ -2858,10 +2866,12 @@ class LibrarySession(
         var eventVersion = -1L
         while (true) {
             if (isShuttingDown.get()) break
+            val needsFastPoll = _ui.value.library.any { it.engineId != null && needsDiscoveryStatusRefresh(it) }
+            val waitTimeoutMs = if (needsFastPoll) 5_000L else 60_000L
             val nextVersion = try {
                 // Bound recovery reads for newly attached/missing status and
                 // metadata-pending records; ordinary idle rows stay event-driven.
-                withContext(io) { engineHost.awaitChange(eventVersion, 5_000) }
+                withContext(io) { engineHost.awaitChange(eventVersion, waitTimeoutMs) }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 delay(500)

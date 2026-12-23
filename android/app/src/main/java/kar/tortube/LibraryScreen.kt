@@ -112,26 +112,29 @@ fun LibraryScreen(
 
     val colors = MaterialTheme.colorScheme
     val isTv = LocalIsTv.current
-    val filterCounts = remember(state.library, query) {
-        val searched = state.library.filterLibrary(query)
-        LibraryFilter.entries.associateWith { kind -> searched.count { it.matchesFilter(kind) } }
-    }
-    val visible by produceState(state.library, state.library, sort, filter, query) {
+    val libraryView by produceState(
+        initialValue = state.library to LibraryFilter.entries.associateWith { 0 },
+        state.library,
+        sort,
+        filter,
+        query,
+    ) {
         value = withContext(Dispatchers.Default) {
-            state.library.stableLibrarySort(sort).applyFilter(filter).filterLibrary(query)
+            val searched = state.library.filterLibrary(query)
+            val counts = LibraryFilter.entries.associateWith { kind -> searched.count { it.matchesFilter(kind) } }
+            val rows = state.library.stableLibrarySort(sort).applyFilter(filter).filterLibrary(query)
+            rows to counts
         }
     }
-    val activityLine = libraryActivityLine(state.library)
+    val visible = libraryView.first
+    val filterCounts = libraryView.second
+    val activityLine = remember(state.library) { libraryActivityLine(state.library) }
     val normalDensity = androidx.compose.ui.platform.LocalDensity.current
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val appLogoBitmap = remember(ctx) {
-        runCatching {
-            ctx.packageManager
-                .getApplicationIcon(ctx.applicationInfo)
-                .toBitmap(96, 96)
-                .asImageBitmap()
-        }.getOrNull()
-    }
+        (ctx.applicationContext as? WebtorApp)?.appIcon
+            ?: kotlinx.coroutines.flow.MutableStateFlow(null)
+    }.collectAsState().value
 
     CompactDensity {
     Scaffold(
@@ -1108,8 +1111,9 @@ fun VideoPreviewPager(
             state = pager,
             modifier = Modifier.fillMaxSize(),
         ) { page ->
+            val pageBitmap = remember(ready[page]) { ready[page].asImageBitmap() }
             Image(
-                ready[page].asImageBitmap(),
+                pageBitmap,
                 contentDescription = "${entry.title}, preview ${page + 1} of ${ready.size}",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),

@@ -10,11 +10,13 @@ import android.util.Base64
 import android.util.Log
 import kar.tortube.BuildConfig
 import kar.tortube.DownloadEntry
+import kar.tortube.NetworkSnapshot
 import kar.tortube.ThumbnailRepository
 import kar.tortube.search.MediaMetadataParser
 import kar.tortube.search.domain.model.Category
 import kar.tortube.search.domain.model.MagnetUri
 import kar.tortube.search.domain.model.Torrent
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -28,6 +30,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
@@ -201,6 +204,8 @@ class TorTubeMesh(context: Context) {
     private val blockedHashes: MutableSet<String> = ConcurrentHashMap.newKeySet<String>().apply {
         addAll(prefs.getStringSet(KEY_BLOCKED_HASHES, emptySet()).orEmpty())
     }
+    private val playbackBuffering = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val helloGossipAt = ConcurrentHashMap<String, Long>()
 
     private val _cards = MutableStateFlow<List<MeshVideoCard>>(emptyList())
     val cards: StateFlow<List<MeshVideoCard>> = _cards.asStateFlow()
@@ -300,6 +305,7 @@ class TorTubeMesh(context: Context) {
     private val searchForwardOrigin = ConcurrentHashMap<String, SearchOrigin>()
     private val gossipDiverseCursor = AtomicInteger(0)
     private val emitCardsScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val updateStatusScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
     // In-flight progressive HD JXL thumbnail downloads from peers
     private val thumbDownloads = ConcurrentHashMap<String, ThumbDownloadSession>()
     // In-flight pinned starting/ending piece downloads from peers ("infoHash:pieceIndex")
@@ -308,10 +314,17 @@ class TorTubeMesh(context: Context) {
 
     @Volatile private var udpSocket: DatagramSocket? = null
     @Volatile private var tcpServerSocket: ServerSocket? = null
+    @Volatile private var lsdSocket: MulticastSocket? = null
     @Volatile private var tcpListenPort: Int = 0
     @Volatile private var btListenPort: Int = 0
     @Volatile private var started = false
     @Volatile private var presencePaused = false
+    private val appInForeground = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val networkOnline = java.util.concurrent.atomic.AtomicBoolean(true)
+    @Volatile private var lastNetworkGeneration: Long = -1L
+    private val presenceSignal = java.util.concurrent.atomic.AtomicReference(CompletableDeferred<Unit>())
+    private val tcpClientSemaphore = Semaphore(8)
+    @Volatile private var lastDhtQueryAtMs: Long = 0L
 
     // 6 MB RAM cache for Stage-1 preview bitmaps so Compose NEVER decodes on the Main thread
     private val previewBitmapCache = object : android.util.LruCache<String, Bitmap>(6 * 1024 * 1024) {
@@ -358,10 +371,14 @@ class TorTubeMesh(context: Context) {
                 put("to", remotePeerId)
                 put("sdp", sdp)
             }.toString()
-            if (type == "rtc_a" && relayUrl != null && fromWssPeerId != null && offerId != null) {
+            val sentDirect = type == "rtc_a" &&
+                relayUrl != null &&
+                fromWssPeerId != null &&
+                offerId != null &&
                 wssSignaler.sendDirectAnswer(relayUrl, fromWssPeerId, offerId, signal)
+            if (!sentDirect) {
+                wssSignaler.broadcastFrame(signal)
             }
-            wssSignaler.broadcastFrame(signal)
         },
         onChannelOpened = { remotePeerId ->
             updateStatus()
@@ -415,8 +432,8 @@ class TorTubeMesh(context: Context) {
         onDeltaChunk = { remotePeerId, compressedPayload ->
             handleDeltaChunk(remotePeerId, compressedPayload)
         },
-        onDeltaEnd = { remotePeerId ->
-            handleDeltaEnd(remotePeerId)
+        onDeltaEnd = { remotePeerId, status ->
+            handleDeltaEnd(remotePeerId, status)
         },
     )
 
@@ -482,6 +499,72 @@ class TorTubeMesh(context: Context) {
         loadCatalogFromDisk()
     }
 
+    private fun signalPresenceChange() {
+        presenceSignal.getAndSet(CompletableDeferred()).complete(Unit)
+    }
+
+    private fun updateLanDiscoveryState() {
+        val wantLan = started && !presencePaused && appInForeground.get() && networkOnline.get() && _sharingEnabled.value
+        if (wantLan) {
+            val uPort = udpSocket?.localPort ?: 0
+            val tPort = tcpListenPort
+            if (uPort in 1..65535 && tPort in 1..65535) {
+                mdnsDiscovery.start(uPort, tPort)
+            }
+        } else {
+            mdnsDiscovery.stop()
+            // Close active MulticastSocket so runLsdListener releases MulticastLock immediately
+            runCatching { lsdSocket?.close() }
+        }
+        signalPresenceChange()
+    }
+
+    fun setAppForeground(foreground: Boolean) {
+        if (appInForeground.getAndSet(foreground) == foreground) return
+        wssSignaler.setLowPowerMode(!foreground)
+        rtcTransport.setLowPowerMode(!foreground)
+        updateLanDiscoveryState()
+    }
+
+    /**
+     * Pauses background mesh gossip & bulk delta transfers while the built-in player is
+     * actively buffering a torrent stream so 100% of radio & CPU go to starting playback.
+     */
+    fun setPlaybackBuffering(buffering: Boolean) {
+        if (playbackBuffering.getAndSet(buffering) == buffering) return
+        if (buffering) {
+            for (job in activeDeltaSenders.values) job.cancel()
+            activeDeltaSenders.clear()
+        }
+    }
+
+    private fun isLanAddress(addr: InetSocketAddress?): Boolean {
+        val inet = addr?.takeIf { !it.isUnresolved }?.address ?: return false
+        return inet.isSiteLocalAddress || inet.isLinkLocalAddress
+    }
+
+    private fun isLanPeer(peerId: String): Boolean = isLanAddress(verifiedPeers[peerId]?.address)
+
+    fun onNetworkChanged(snapshot: NetworkSnapshot) {
+        val prevGen = lastNetworkGeneration
+        lastNetworkGeneration = snapshot.generation
+        val switched = prevGen >= 0L && prevGen != snapshot.generation
+        val prevOnline = networkOnline.getAndSet(snapshot.connected)
+        wssSignaler.setNetworkOnline(snapshot.connected, networkSwitched = switched)
+        if (prevOnline != snapshot.connected || switched) {
+            updateLanDiscoveryState()
+        }
+    }
+
+    /** Called by MeshRelayService.onTimeout() when Android 15+ expires the 6-hour background FGS window. */
+    fun onRelayServiceTimeout() {
+        if (appInForeground.get()) return
+        presencePaused = true
+        announceOffline(keepSignalerRunning = true)
+        wssSignaler.setPaused(true)
+        updateLanDiscoveryState()
+    }
+
     fun start() {
         if (started) return
         started = true
@@ -490,14 +573,11 @@ class TorTubeMesh(context: Context) {
         scope.launch { runLsdListener() }
         scope.launch { runPeriodicDiscoveryAndGossip() }
         scope.launch {
-            // Wait briefly for UDP & TCP sockets to bind before registering mDNS
+            // Wait briefly for UDP & TCP sockets to bind before registering mDNS (foreground only)
             delay(500)
-            val uPort = udpSocket?.localPort ?: 0
-            val tPort = tcpListenPort
-            if (uPort in 1..65535 && tPort in 1..65535) {
-                mdnsDiscovery.start(uPort, tPort)
-            }
+            updateLanDiscoveryState()
         }
+        wssSignaler.setLowPowerMode(!appInForeground.get())
         wssSignaler.start { buildWssAnnouncePayloads() }
         if (shouldRunRelayService()) {
             MeshRelayService.start(appContext)
@@ -532,6 +612,21 @@ class TorTubeMesh(context: Context) {
     }
 
     /**
+     * Predictive Instant-Start pre-warm: restores pinned startup pieces and requests missing
+     * head/tail pieces from mesh peers on Dispatchers.IO as soon as the user opens a torrent's
+     * details or prepares playback, shaving seconds off first-frame time.
+     */
+    fun prewarmMagnet(magnet: String) {
+        val hash = MediaMetadataParser.extractInfoHash(magnet) ?: return
+        scope.launch(Dispatchers.IO) {
+            relayStore.restoreStartupPiecesToEngine(hash)
+            if (relayStore.pinnedPieceIndices(hash).isEmpty()) {
+                requestPinnedPiecesFromPeers(hash)
+            }
+        }
+    }
+
+    /**
      * Prepares a magnet link for instant P2P startup before handing it to the Rust engine:
      * 1. Restores any pinned starting & ending pieces from the 100 MB Relay Store into `.startup/<hash>/`.
      * 2. Appends `&x.pe=<ip>:<btPort>` for verified TorTube peers so the engine dials them immediately.
@@ -547,11 +642,16 @@ class TorTubeMesh(context: Context) {
             requestPinnedPiecesFromPeers(hash)
         }
 
-        // 3. Inject verified TorTube peers' BitTorrent endpoints as x.pe parameters (up to 6 peers)
+        // 3. Inject verified TorTube peers' BitTorrent endpoints as x.pe parameters (up to 6 peers),
+        // strictly prioritizing LAN peers first for zero-internet multi-MB/s local transfers.
         val holderPeerIds = holders[hash]?.keys.orEmpty()
         val prioritizedPeers = verifiedPeers.values
             .filter { it.btPort in 1..65535 }
-            .sortedByDescending { it.peerId in holderPeerIds }
+            .sortedWith(
+                compareByDescending<VerifiedPeer> { isLanAddress(it.address) }
+                    .thenByDescending { it.peerId in holderPeerIds }
+                    .thenByDescending { it.lastSeenMs },
+            )
             .take(6)
 
         if (prioritizedPeers.isEmpty()) return magnet
@@ -622,18 +722,26 @@ class TorTubeMesh(context: Context) {
             if (ensureRelayService && shouldRunRelayService()) {
                 MeshRelayService.start(appContext)
             }
-            if (!presencePaused) return
+            if (!presencePaused) {
+                updateLanDiscoveryState()
+                return
+            }
             presencePaused = false
             wssSignaler.start { buildWssAnnouncePayloads() }
             wssSignaler.setPaused(false) { buildWssAnnouncePayloads() }
+            updateLanDiscoveryState()
             scope.launch { refreshNow() }
         } else {
-            // Keep running 24/7 in background when Mesh Relay Node mode is active
-            if (shouldRunRelayService()) return
+            // Keep running in low-power background mode when Mesh Relay Node mode is active
+            if (shouldRunRelayService()) {
+                updateLanDiscoveryState()
+                return
+            }
             if (presencePaused) return
             presencePaused = true
             announceOffline(keepSignalerRunning = true)
             wssSignaler.setPaused(true)
+            updateLanDiscoveryState()
         }
     }
 
@@ -643,8 +751,13 @@ class TorTubeMesh(context: Context) {
      */
     fun stopForAppExit() {
         presencePaused = true
+        appInForeground.set(false)
         MeshRelayService.stop(appContext)
+        mdnsDiscovery.stop()
+        runCatching { lsdSocket?.close() }
         announceOffline(keepSignalerRunning = false)
+        rtcTransport.closeAllPeers()
+        signalPresenceChange()
     }
 
     /** Immediately notifies connected peers that this device is leaving the mesh. */
@@ -1459,10 +1572,12 @@ class TorTubeMesh(context: Context) {
                 }
                 is SearchOrigin.Wss -> {
                     val bundle = buildWssBundleJson(matches.map { buildCardJson(it, type = "sres", reqId = reqId) })
-                    if (origin.fromWssPeerId != null && origin.offerId != null) {
+                    val sentDirect = origin.fromWssPeerId != null &&
+                        origin.offerId != null &&
                         wssSignaler.sendDirectAnswer(origin.relayUrl, origin.fromWssPeerId, origin.offerId, bundle)
+                    if (!sentDirect) {
+                        wssSignaler.broadcastFrame(bundle)
                     }
-                    wssSignaler.broadcastFrame(bundle)
                 }
             }
         }
@@ -1600,7 +1715,17 @@ class TorTubeMesh(context: Context) {
                     if (server.isClosed) break
                     continue
                 }
-                scope.launch { handleTcpClient(client) }
+                if (!tcpClientSemaphore.tryAcquire()) {
+                    runCatching { client.close() }
+                    continue
+                }
+                scope.launch {
+                    try {
+                        handleTcpClient(client)
+                    } finally {
+                        tcpClientSemaphore.release()
+                    }
+                }
             }
         } finally {
             runCatching { server.close() }
@@ -1736,51 +1861,66 @@ class TorTubeMesh(context: Context) {
         }
     }
 
+    /**
+     * Listens for BitTorrent LSD multicast ONLY while the app is actively in the foreground,
+     * online, and sharing is enabled. Releases `MulticastLock` & closes the socket immediately
+     * when backgrounded/screen-off/paused so Wi-Fi hardware multicast filtering saves battery.
+     */
     private suspend fun runLsdListener() {
-        val multicastLock = runCatching {
-            val wm = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            wm?.createMulticastLock("tortube-mesh-lsd")?.apply {
-                setReferenceCounted(false)
-                acquire()
+        val buf = ByteArray(1024)
+        while (scope.isActive) {
+            while (scope.isActive && (presencePaused || !appInForeground.get() || !networkOnline.get() || !_sharingEnabled.value)) {
+                presenceSignal.get().await()
             }
-        }.getOrNull()
-        val group = runCatching { InetAddress.getByName(LSD_MULTICAST_ADDR) }.getOrNull()
-        val sock = if (group != null) {
-            runCatching {
-                MulticastSocket(LSD_PORT).apply {
-                    reuseAddress = true
-                    @Suppress("DEPRECATION")
-                    joinGroup(group)
+            if (!scope.isActive) break
+
+            val multicastLock = runCatching {
+                val wm = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                wm?.createMulticastLock("tortube-mesh-lsd")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
                 }
             }.getOrNull()
-        } else null
-        if (sock == null) {
-            runCatching { multicastLock?.release() }
-            return
-        }
-
-        val buf = ByteArray(1024)
-        try {
-            while (scope.isActive && !sock.isClosed) {
-                val packet = DatagramPacket(buf, buf.size)
-                try {
-                    sock.receive(packet)
-                } catch (_: Throwable) {
-                    break
-                }
-                val msg = String(packet.data, 0, packet.length, StandardCharsets.UTF_8)
-                if (!msg.contains(MESH_INFO_HASH_HEX, ignoreCase = true)) continue
-                if (msg.contains("tortube-$nodeIdHex")) continue
-                val portLine = msg.lineSequence().firstOrNull { it.startsWith("Port:", ignoreCase = true) } ?: continue
-                val port = portLine.substringAfter(":").trim().toIntOrNull() ?: continue
-                if (port in 1..65535) {
-                    val peer = InetSocketAddress(packet.address, port)
-                    probeCandidatePeer(peer)
-                }
+            val group = runCatching { InetAddress.getByName(LSD_MULTICAST_ADDR) }.getOrNull()
+            val sock = if (group != null) {
+                runCatching {
+                    MulticastSocket(LSD_PORT).apply {
+                        reuseAddress = true
+                        @Suppress("DEPRECATION")
+                        joinGroup(group)
+                    }
+                }.getOrNull()
+            } else null
+            if (sock == null) {
+                runCatching { multicastLock?.release() }
+                val sig = presenceSignal.get()
+                withTimeoutOrNull(30_000L) { sig.await() }
+                continue
             }
-        } finally {
-            runCatching { sock.close() }
-            runCatching { multicastLock?.release() }
+            lsdSocket = sock
+            try {
+                while (scope.isActive && !sock.isClosed && !presencePaused && appInForeground.get() && networkOnline.get()) {
+                    val packet = DatagramPacket(buf, buf.size)
+                    try {
+                        sock.receive(packet)
+                    } catch (_: Throwable) {
+                        break
+                    }
+                    val msg = String(packet.data, 0, packet.length, StandardCharsets.UTF_8)
+                    if (!msg.contains(MESH_INFO_HASH_HEX, ignoreCase = true)) continue
+                    if (msg.contains("tortube-$nodeIdHex")) continue
+                    val portLine = msg.lineSequence().firstOrNull { it.startsWith("Port:", ignoreCase = true) } ?: continue
+                    val port = portLine.substringAfter(":").trim().toIntOrNull() ?: continue
+                    if (port in 1..65535) {
+                        val peer = InetSocketAddress(packet.address, port)
+                        probeCandidatePeer(peer)
+                    }
+                }
+            } finally {
+                if (lsdSocket === sock) lsdSocket = null
+                runCatching { sock.close() }
+                runCatching { multicastLock?.release() }
+            }
         }
     }
 
@@ -1822,52 +1962,82 @@ class TorTubeMesh(context: Context) {
 
     private suspend fun runPeriodicDiscoveryAndGossip() {
         delay(600)
-        bootstrapDht()
-        sendLsdAnnounce()
-        announceToGlobalTrackers(force = true)
-        delay(4_000)
-        queryDhtForMeshPeers()
-        sendLsdAnnounce()
-        scrapeCatalogSeeders(force = true)
-        updateStatus()
+        if (!presencePaused && networkOnline.get()) {
+            bootstrapDht()
+            if (appInForeground.get()) sendLsdAnnounce()
+            announceToGlobalTrackers(force = true)
+            delay(4_000)
+            if (!presencePaused && networkOnline.get()) {
+                queryDhtForMeshPeers()
+                lastDhtQueryAtMs = System.currentTimeMillis()
+                if (appInForeground.get()) sendLsdAnnounce()
+                if (appInForeground.get()) scrapeCatalogSeeders(force = true)
+                updateStatus()
+            }
+        }
         while (scope.isActive) {
-            if (!presencePaused) {
+            // Suspend with ZERO CPU/radio wakeups while paused or offline
+            while (scope.isActive && (presencePaused || !networkOnline.get())) {
+                presenceSignal.get().await()
+            }
+            if (!scope.isActive) break
+
+            val fg = appInForeground.get()
+            val now = System.currentTimeMillis()
+            if (fg) {
+                // Active foreground cadence: LAN LSD + DHT only when needed + UDP pings + tracker scrape
                 sendLsdAnnounce()
                 announceToGlobalTrackers(force = false)
-                queryDhtForMeshPeers()
+                val dhtInterval = if (verifiedPeers.size >= 4) 120_000L else 20_000L
+                if (now - lastDhtQueryAtMs >= dhtInterval) {
+                    lastDhtQueryAtMs = now
+                    queryDhtForMeshPeers()
+                }
                 pingVerifiedPeers()
-                if (_sharingEnabled.value) {
-                    // Heartbeat any videos actively being watched on this device so live count never expires mid-playback
-                    val now = System.currentTimeMillis()
-                    for (watchHash in activeLocalWatchHashes) {
-                        val c = recordWatcher(watchHash, selfPeerId, now)
-                        catalogDb.updateWatchers(watchHash, c)
-                        val pulseMsg = buildJsonObject {
-                            put("t", "pulse")
-                            put("ih", watchHash)
-                            put("p", selfPeerId)
-                            put("ts", now)
-                        }.toString()
-                        broadcastMeshFrame(pulseMsg)
-                    }
+            } else {
+                // Low-power background relay mode: keep WebRTC peers & global tracker alive
+                // without blasting LAN multicast, DHT floods, or UDP tracker scrapes.
+                announceToGlobalTrackers(force = false)
+                if (verifiedPeers.size < 2 && now - lastDhtQueryAtMs >= 300_000L) {
+                    lastDhtQueryAtMs = now
+                    queryDhtForMeshPeers()
+                }
+            }
+
+            if (_sharingEnabled.value) {
+                // Heartbeat any videos actively being watched on this device so live count never expires mid-playback
+                for (watchHash in activeLocalWatchHashes) {
+                    val c = recordWatcher(watchHash, selfPeerId, now)
+                    catalogDb.updateWatchers(watchHash, c)
+                    val pulseMsg = buildJsonObject {
+                        put("t", "pulse")
+                        put("ih", watchHash)
+                        put("p", selfPeerId)
+                        put("ts", now)
+                    }.toString()
+                    broadcastMeshFrame(pulseMsg)
+                }
+                val buffering = playbackBuffering.get()
+                if (fg && !buffering) {
                     gossipTopCards()
-                    checkSyncPullWatchdog()
-                    if (now - lastDigestResyncAtMs >= DIGEST_RESYNC_INTERVAL_MS) {
-                        lastDigestResyncAtMs = now
-                        for (pid in rtcTransport.openPeerIds()) {
-                            sendDigestToPeer(pid)
-                        }
+                }
+                checkSyncPullWatchdog()
+                if (!buffering && now - lastDigestResyncAtMs >= DIGEST_RESYNC_INTERVAL_MS) {
+                    lastDigestResyncAtMs = now
+                    for (pid in rtcTransport.openPeerIds()) {
+                        sendDigestToPeer(pid)
                     }
                 }
+            }
+            if (fg) {
                 retryPendingThumbDownloads()
                 scrapeCatalogSeeders(force = false)
             }
             pruneStaleEntries()
-            if (enforceRelayBudget()) {
-                emitCards()
-            }
             updateStatus()
-            delay(10_000)
+            val sleepMs = if (fg) 20_000L else 90_000L
+            val sig = presenceSignal.get()
+            withTimeoutOrNull(sleepMs) { sig.await() }
         }
     }
 
@@ -2067,9 +2237,14 @@ class TorTubeMesh(context: Context) {
     private fun parseEndpointString(spec: String): InetSocketAddress? {
         val idx = spec.lastIndexOf(':')
         if (idx <= 0) return null
-        val host = spec.substring(0, idx).trim()
+        val rawHost = spec.substring(0, idx).trim()
+        val host = rawHost.removePrefix("[").removeSuffix("]")
         val port = spec.substring(idx + 1).trim().toIntOrNull() ?: return null
         if (host.isBlank() || port !in 1..65535) return null
+        // Reject arbitrary hostnames before InetAddress.getByName() so untrusted peers cannot
+        // stall the UDP receive loop with blocking DNS lookups.
+        val isIpLiteral = host.all { it in '0'..'9' || it == '.' || it == ':' || it in 'a'..'f' || it in 'A'..'F' }
+        if (!isIpLiteral) return null
         val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return null
         if (addr.isAnyLocalAddress || addr.isLoopbackAddress) return null
         return InetSocketAddress(addr, port)
@@ -2098,9 +2273,24 @@ class TorTubeMesh(context: Context) {
         sendMeshFrame(ack, target)
     }
 
+    private fun sendKeepalivePing(target: InetSocketAddress) {
+        val ping = buildJsonObject {
+            put("t", "ping")
+            put("p", selfPeerId)
+            if (btListenPort in 1..65535) put("bt", btListenPort)
+            if (tcpListenPort in 1..65535) put("tp", tcpListenPort)
+        }.toString()
+        sendMeshFrame(ping, target)
+    }
+
     private fun pingVerifiedPeers() {
+        val now = System.currentTimeMillis()
+        helloGossipAt.entries.removeIf { now - it.value > 180_000L }
         for (vp in verifiedPeers.values) {
-            sendHello(vp.address)
+            if (vp.address.isUnresolved) continue
+            // Skip UDP keepalives for peers that already have an open WebRTC DataChannel
+            if (rtcTransport.isPeerOpen(vp.peerId)) continue
+            sendKeepalivePing(vp.address)
         }
     }
 
@@ -2129,6 +2319,10 @@ class TorTubeMesh(context: Context) {
         if (remotePeerId.length < 8 || remotePeerId.equals(selfPeerId, ignoreCase = true)) return
         val msgType = obj["t"]?.jsonPrimitive?.content
         if (msgType == "bye") {
+            val existing = verifiedPeers[remotePeerId]
+            if (existing != null && !existing.address.isUnresolved && existing.address.address != sender.address) {
+                return
+            }
             removeRemotePeer(remotePeerId)
             return
         }
@@ -2137,10 +2331,18 @@ class TorTubeMesh(context: Context) {
         val isNewPeer = markPeerVerified(remotePeerId, sender, remoteBtPort, remoteTcpPort)
 
         when (msgType) {
+            "ping" -> {
+                // Lightweight keepalive: markPeerVerified already refreshed lastSeenMs; no burst reply.
+            }
             "hello" -> {
                 sendAck(sender)
-                sendPexTo(sender, remotePeerId)
-                if (_sharingEnabled.value) gossipTopCardsTo(sender)
+                val now = System.currentTimeMillis()
+                val prevGossip = helloGossipAt[remotePeerId] ?: 0L
+                if (now - prevGossip >= 60_000L) {
+                    helloGossipAt[remotePeerId] = now
+                    sendPexTo(sender, remotePeerId)
+                    if (_sharingEnabled.value && !playbackBuffering.get()) gossipTopCardsTo(sender)
+                }
             }
             "more" -> {
                 if (!_sharingEnabled.value) return
@@ -2561,6 +2763,7 @@ class TorTubeMesh(context: Context) {
                 updatedAtMs = maxOf(existing.updatedAtMs, safeTs),
             )
         }
+        if (existing != null && merged == existing) return
         catalogDb.upsert(merged)
         emitCards()
         // Budget enforcement runs in the 10s periodic loop & post-delta-sync (avoiding per-card disk scans).
@@ -2784,6 +2987,12 @@ class TorTubeMesh(context: Context) {
         if (remotePeerId.length < 8 || remotePeerId.equals(selfPeerId, ignoreCase = true)) return
         val msgType = obj["t"]?.jsonPrimitive?.content
         if (msgType == "bye") {
+            val expectedPrefix = fromWssPeerId
+                ?.takeIf { it.startsWith("-TT1000-") }
+                ?.removePrefix("-TT1000-")
+            if (expectedPrefix != null && !remotePeerId.startsWith(expectedPrefix, ignoreCase = true)) {
+                return
+            }
             removeRemotePeer(remotePeerId)
             return
         }
@@ -2813,18 +3022,22 @@ class TorTubeMesh(context: Context) {
                     val bundles = packCardsIntoWssBundles(cards, maxBundles = 12, maxPerBundle = 5)
                     if (bundles.isEmpty()) {
                         val hello = buildHelloJson()
-                        if (fromWssPeerId != null && offerId != null) {
+                        val sentDirect = fromWssPeerId != null &&
+                            offerId != null &&
                             wssSignaler.sendDirectAnswer(relayUrl, fromWssPeerId, offerId, hello, roomInfoHash)
+                        if (!sentDirect) {
+                            wssSignaler.announcePayloads(listOf(hello))
                         }
-                        wssSignaler.announcePayloads(listOf(hello))
                     } else {
-                        if (fromWssPeerId != null && offerId != null) {
+                        val sentDirect = fromWssPeerId != null &&
+                            offerId != null &&
                             wssSignaler.sendDirectAnswer(relayUrl, fromWssPeerId, offerId, bundles.first(), roomInfoHash)
+                        if (!sentDirect) {
+                            wssSignaler.announcePayloads(listOf(bundles.first()))
                         }
-                        wssSignaler.announcePayloads(listOf(bundles.first()))
                         for (i in 1 until bundles.size) {
                             delay(350)
-                            if (presencePaused) break
+                            if (presencePaused || rtcTransport.isPeerOpen(remotePeerId)) break
                             wssSignaler.broadcastFrame(bundles[i], roomInfoHash)
                         }
                     }
@@ -2884,10 +3097,13 @@ class TorTubeMesh(context: Context) {
                 scope.launch {
                     bundles.forEachIndexed { idx, b ->
                         if (presencePaused) return@launch
-                        if (idx == 0 && fromWssPeerId != null && offerId != null) {
+                        val sentDirect = idx == 0 &&
+                            fromWssPeerId != null &&
+                            offerId != null &&
                             wssSignaler.sendDirectAnswer(relayUrl, fromWssPeerId, offerId, b)
+                        if (!sentDirect) {
+                            wssSignaler.broadcastFrame(b)
                         }
-                        wssSignaler.broadcastFrame(b)
                         if (idx < bundles.lastIndex) delay(350)
                     }
                 }
@@ -3156,10 +3372,10 @@ class TorTubeMesh(context: Context) {
             ?: InetSocketAddress.createUnresolved("webrtc", 0)
         markPeerVerified(remotePeerId, syntheticAddr)
 
-        // Anti-DoS cooldown: at most 1 outbound Bloom diff per peer per 60s
+        // Anti-DoS cooldown (60s) and playback-buffering yield
         val prevServe = bloomServeAt[remotePeerId] ?: 0L
-        if (now - prevServe < BLOOM_SERVE_COOLDOWN_MS) {
-            rtcTransport.sendDeltaEnd(remotePeerId)
+        if (playbackBuffering.get() || now - prevServe < BLOOM_SERVE_COOLDOWN_MS) {
+            rtcTransport.sendDeltaEnd(remotePeerId, WebRtcMeshTransport.DELTA_END_REFUSED)
             return
         }
         bloomServeAt[remotePeerId] = now
@@ -3167,41 +3383,53 @@ class TorTubeMesh(context: Context) {
         activeDeltaSenders.remove(remotePeerId)?.cancel()
         val job = scope.launch(Dispatchers.IO) {
             outboundDeltaSemaphore.withPermit {
-                var offset = 0
+                var pageCursor: MeshCatalogDb.HealthPageCursor? = null
                 var sentCards = 0
                 var sentChunks = 0
+                var endStatus = WebRtcMeshTransport.DELTA_END_COMPLETE
                 val missingBatch = ArrayList<MeshVideoCard>(DELTA_BATCH_CARDS)
                 try {
-                    while (isActive && rtcTransport.isPeerOpen(remotePeerId) && sentCards < MAX_DELTA_CARDS_PER_SYNC) {
-                        // Short paginated query: cursor closes BEFORE any compression/network delay (no WAL blocking)
-                        val page = catalogDb.getHealthOrderedPage(offset, 250)
-                        if (page.isEmpty()) break
-                        offset += page.size
+                    while (isActive && !playbackBuffering.get() && rtcTransport.isPeerOpen(remotePeerId) && sentCards < MAX_DELTA_CARDS_PER_SYNC) {
+                        // Short keyset-paginated query: O(N) scan and cursor closes BEFORE any network I/O
+                        val (page, nextCursor) = catalogDb.getHealthOrderedPageAfter(pageCursor, 250)
+                        if (page.isEmpty() || nextCursor == null) break
+                        pageCursor = nextCursor
                         for (card in page) {
                             if (isBlocked(card.infoHash)) continue
+                            if (BuildConfig.PERSONAL && MediaMetadataParser.isNsfw(card.title)) continue
                             if (!filter.acceptsCard(card.infoHash, card.seedersCount, card.watchersCount)) continue
                             missingBatch.add(card)
                             if (missingBatch.size >= DELTA_BATCH_CARDS || sentCards + missingBatch.size >= MAX_DELTA_CARDS_PER_SYNC) {
-                                if (!flushDeltaBatch(remotePeerId, missingBatch)) return@withPermit
+                                if (!flushDeltaBatch(remotePeerId, missingBatch)) {
+                                    endStatus = WebRtcMeshTransport.DELTA_END_PARTIAL
+                                    return@withPermit
+                                }
                                 sentCards += missingBatch.size
                                 sentChunks++
                                 missingBatch.clear()
-                                if (sentCards >= MAX_DELTA_CARDS_PER_SYNC) break
+                                if (sentCards >= MAX_DELTA_CARDS_PER_SYNC) {
+                                    endStatus = WebRtcMeshTransport.DELTA_END_PARTIAL
+                                    break
+                                }
                             }
                         }
                     }
-                    if (missingBatch.isNotEmpty() && rtcTransport.isPeerOpen(remotePeerId)) {
+                    if (!isActive || playbackBuffering.get()) {
+                        endStatus = WebRtcMeshTransport.DELTA_END_PARTIAL
+                    } else if (missingBatch.isNotEmpty() && rtcTransport.isPeerOpen(remotePeerId)) {
                         if (flushDeltaBatch(remotePeerId, missingBatch)) {
                             sentCards += missingBatch.size
                             sentChunks++
+                        } else {
+                            endStatus = WebRtcMeshTransport.DELTA_END_PARTIAL
                         }
                         missingBatch.clear()
                     }
                 } finally {
                     if (rtcTransport.isPeerOpen(remotePeerId)) {
-                        rtcTransport.sendDeltaEnd(remotePeerId)
+                        rtcTransport.sendDeltaEnd(remotePeerId, endStatus)
                     }
-                    Log.d(TAG, "Bloom delta sent to ${remotePeerId.take(8)}: $sentCards cards in $sentChunks chunks")
+                    Log.d(TAG, "Bloom delta sent to ${remotePeerId.take(8)}: $sentCards cards in $sentChunks chunks (status=$endStatus)")
                 }
             }
         }
@@ -3243,13 +3471,17 @@ class TorTubeMesh(context: Context) {
 
         val decoded = MeshDeltaCodec.decodeChunk(compressedPayload, remotePeerId, ::buildCanonicalMagnet)
         if (decoded.isEmpty()) return
-        val valid = decoded.filter { !isBlocked(it.infoHash) }
+        val valid = decoded.filter { card ->
+            !isBlocked(card.infoHash) &&
+                MediaMetadataParser.isLikelyVideo(card.title) &&
+                (!BuildConfig.PERSONAL || !MediaMetadataParser.isNsfw(card.title))
+        }
         if (valid.isEmpty()) return
 
         val added = catalogDb.bulkInsertNew(valid)
         synchronized(syncLockMutex) {
             if (activeSyncPullPeer == remotePeerId) {
-                activeSyncPullCardsReceived += valid.size
+                activeSyncPullCardsReceived += added.coerceAtLeast(1)
             }
         }
         if (added > 0) {
@@ -3258,9 +3490,11 @@ class TorTubeMesh(context: Context) {
         }
     }
 
-    private fun handleDeltaEnd(remotePeerId: String) {
-        lastRemoteDigest[remotePeerId]?.let { d ->
-            lastSyncedRemoteDigest[remotePeerId] = d.count to d.digest64
+    private fun handleDeltaEnd(remotePeerId: String, status: Byte) {
+        if (status == WebRtcMeshTransport.DELTA_END_COMPLETE) {
+            lastRemoteDigest[remotePeerId]?.let { d ->
+                lastSyncedRemoteDigest[remotePeerId] = d.count to d.digest64
+            }
         }
         val wasHolder = releaseSyncPullLock(remotePeerId)
         if (wasHolder) {
@@ -3280,10 +3514,13 @@ class TorTubeMesh(context: Context) {
             if (activeSyncPullPeer != remotePeerId) return false
             activeSyncPullPeer = null
             released = true
-            // Pick the queued open peer with the largest catalog next
+            // Prioritize LAN peers first for fast local Wi-Fi sync, then largest catalog
             nextPeer = pendingSyncPeers
                 .filter { rtcTransport.isPeerOpen(it) }
-                .maxByOrNull { lastRemoteDigest[it]?.count ?: 0 }
+                .maxWithOrNull(
+                    compareBy<String> { isLanPeer(it) }
+                        .thenBy { lastRemoteDigest[it]?.count ?: 0 },
+                )
             if (nextPeer != null) {
                 val now = System.currentTimeMillis()
                 activeSyncPullPeer = nextPeer
@@ -3326,8 +3563,22 @@ class TorTubeMesh(context: Context) {
         }
         candidatePeers.entries.removeIf { now - it.value > CANDIDATE_TTL_MS }
         dhtNodes.entries.removeIf { now - it.value > DHT_NODE_TTL_MS }
+        dhtNodeIds.keys.retainAll(dhtNodes.keys)
         seenSearchIds.entries.removeIf { now - it.value > 60_000L }
         searchForwardOrigin.keys.removeIf { !seenSearchIds.containsKey(it) }
+        pieceDownloads.entries.removeIf { now - it.value.startedAtMs > 60_000L }
+        thumbDownloads.entries.removeIf { now - it.value.startedAtMs > 60_000L }
+        peerCardRate.entries.removeIf { now - it.value.first > 120_000L }
+        wssLastReplyAt.entries.removeIf { now - it.value > 300_000L }
+        wssThumbReqAt.entries.removeIf { now - it.value > 300_000L }
+        wssThumbServeAt.entries.removeIf { now - it.value > 300_000L }
+        rtcThumbReqAt.entries.removeIf { now - it.value > 300_000L }
+        peerMoreServeAt.entries.removeIf { now - it.value > 300_000L }
+        bloomServeAt.entries.removeIf { now - it.value > 300_000L }
+        bloomCapablePeers.entries.removeIf { (pid, ts) -> !rtcTransport.isPeerOpen(pid) && now - ts > 600_000L }
+        lastSyncedRemoteDigest.keys.retainAll(verifiedPeers.keys)
+        lastRemoteDigest.keys.retainAll(verifiedPeers.keys)
+        if (wssThumbBuffers.size > 32) wssThumbBuffers.clear()
         // Expire stale active-watcher & holder entries and sync EVERY card to currently live peers
         var cardsChanged = false
         val watcherCutoff = now - WATCHER_TTL_MS
@@ -3337,11 +3588,13 @@ class TorTubeMesh(context: Context) {
                 ts < watcherCutoff || (pid != selfPeerId && pid != nodeIdHex && !verifiedPeers.containsKey(pid))
             }
         }
+        watchers.entries.removeIf { it.value.isEmpty() }
         for ((_, map) in holders) {
             map.entries.removeIf { (pid, ts) ->
                 ts < holderCutoff || (pid != selfPeerId && pid != nodeIdHex && !verifiedPeers.containsKey(pid))
             }
         }
+        holders.entries.removeIf { it.value.isEmpty() }
         val activeHashes = catalogDb.getActivePresenceHashes()
         for (ih in activeHashes) {
             val card = catalogDb.get(ih) ?: continue
@@ -3372,6 +3625,15 @@ class TorTubeMesh(context: Context) {
     }
 
     private fun updateStatus() {
+        if (!updateStatusScheduled.compareAndSet(false, true)) return
+        scope.launch(Dispatchers.IO) {
+            delay(400L)
+            updateStatusScheduled.set(false)
+            updateStatusNow()
+        }
+    }
+
+    private fun updateStatusNow() {
         val isRunning = udpSocket != null && udpSocket?.isClosed == false
         val remote = verifiedPeers.size
         val totalContributors = remote + if (_sharingEnabled.value && isRunning) 1 else 0
@@ -3479,6 +3741,7 @@ class TorTubeMesh(context: Context) {
     private fun loadCatalogFromDisk() {
         scope.launch(Dispatchers.IO) {
             runCatching {
+                relayStore.initializeOnIo()
                 catalogDb.resetLiveWatchersOnBoot()
                 if (relayStore.hasLegacyCatalogFiles()) {
                     val legacyCards = ArrayList<MeshVideoCard>(1024)

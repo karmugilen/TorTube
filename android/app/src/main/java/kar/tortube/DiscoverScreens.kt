@@ -72,8 +72,10 @@ import kar.tortube.search.SearchEngine
 import kar.tortube.search.UserTasteProfile
 import kar.tortube.search.domain.model.Torrent
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -106,16 +108,22 @@ fun HomeFeedScreen(
         mesh.refreshNow()
     }
 
-    val taste = remember(state.library, favorites, history) {
+    val libraryKeySet = remember(state.library) {
+        state.library.mapTo(HashSet(state.library.size)) { it.key.lowercase() }
+    }
+    val libraryIdentity = remember(state.library) { state.library.map { it.key to it.title } }
+    val taste = remember(libraryIdentity, favorites, history) {
         UserTasteProfile.build(state.library, favorites, history)
     }
 
-    val homeCards = remember(meshCards, safeMode, taste, sessionSeed) {
-        val filtered = meshCards.filter { card ->
-            (!safeMode || !MediaMetadataParser.isNsfw(card.title)) &&
-                MediaMetadataParser.isLikelyVideo(card.title)
+    val homeCards by produceState(initialValue = emptyList<MeshVideoCard>(), meshCards, safeMode, taste, sessionSeed) {
+        value = withContext(Dispatchers.Default) {
+            val filtered = meshCards.filter { card ->
+                (!safeMode || !MediaMetadataParser.isNsfw(card.title)) &&
+                    MediaMetadataParser.isLikelyVideo(card.title)
+            }
+            FeedRanker.rankMeshForHome(filtered, taste, sessionSeed)
         }
-        FeedRanker.rankMeshForHome(filtered, taste, sessionSeed)
     }
 
     val isTv = LocalIsTv.current
@@ -181,13 +189,9 @@ fun HomeFeedScreen(
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             val appLogoBitmap = remember(context) {
-                runCatching {
-                    context.packageManager
-                        .getApplicationIcon(context.applicationInfo)
-                        .toBitmap(96, 96)
-                        .asImageBitmap()
-                }.getOrNull()
-            }
+                (context.applicationContext as? WebtorApp)?.appIcon
+                    ?: kotlinx.coroutines.flow.MutableStateFlow(null)
+            }.collectAsState().value
             Surface(color = colors.background) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -477,12 +481,17 @@ fun TrendingFeedScreen(
     val meshStatus by mesh.status.collectAsState()
     val meshCards by mesh.cards.collectAsState()
 
-    val trendingCards = remember(meshCards, safeMode) {
-        val filtered = meshCards.filter { card ->
-            (!safeMode || !MediaMetadataParser.isNsfw(card.title)) &&
-                MediaMetadataParser.isLikelyVideo(card.title)
+    val trendingLibraryKeySet = remember(state.library) {
+        state.library.mapTo(HashSet(state.library.size)) { it.key.lowercase() }
+    }
+    val trendingCards by produceState(initialValue = emptyList<MeshVideoCard>(), meshCards, safeMode) {
+        value = withContext(Dispatchers.Default) {
+            val filtered = meshCards.filter { card ->
+                (!safeMode || !MediaMetadataParser.isNsfw(card.title)) &&
+                    MediaMetadataParser.isLikelyVideo(card.title)
+            }
+            FeedRanker.rankMeshForTrending(filtered)
         }
-        FeedRanker.rankMeshForTrending(filtered)
     }
 
     val isTv = LocalIsTv.current
@@ -744,13 +753,13 @@ fun TrendingFeedScreen(
                 itemsIndexed(
                     items = trendingCards,
                     key = { _, card -> "tr_mesh:${card.infoHash}" },
+                    contentType = { _, _ -> "mesh_card" },
                 ) { idx, card ->
-                    val torrent = remember(card) { card.toTorrent() }
                     MeshYouTubeCard(
                         card = card,
                         mesh = mesh,
                         rank = idx + 1,
-                        inLibrary = state.library.any { it.key.equals(card.infoHash, ignoreCase = true) },
+                        inLibrary = card.infoHash.lowercase() in trendingLibraryKeySet,
                         watchProgress = watchProgressByHash[card.infoHash.lowercase()],
                         isGrid = false,
                         onClick = {

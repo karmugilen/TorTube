@@ -5,9 +5,16 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.media.MediaMetadata
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
@@ -42,6 +49,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
@@ -240,19 +248,31 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
      */
     private fun mpvSend(block: () -> Unit) { commands.execute { mpv(block) } }
 
-    /** Release the player once. Detach the picture first so no render thread touches a freed context. */
-    private fun teardown() {
+    /**
+     * Release the player once. Detach the surface immediately, and run [MPVLib.destroy] off the
+     * main thread when [sync] is false so pressing Back on a stalled torrent never freezes or ANRs.
+     */
+    private fun teardown(sync: Boolean = false) {
         loadJob?.cancel()
-        lock.write {
-            if (!alive) return
-            alive = false
-            // Waits for any callback in progress, so none runs for this activity afterwards.
-            runCatching { MPVLib.removeObserver(this) }
-            runCatching { MPVLib.setPropertyString("vo", "null") }
-            runCatching { MPVLib.setOptionString("force-window", "no") }
-            runCatching { MPVLib.detachSurface() }
-            runCatching { MPVLib.destroy() }
-            if (owner === this) owner = null
+        runCatching { (application as WebtorApp).mesh.setPlaybackBuffering(false) }
+        if (!alive) return
+        alive = false
+        val doDestroy = {
+            lock.write {
+                if (owner === this) {
+                    runCatching { MPVLib.removeObserver(this) }
+                    runCatching { MPVLib.setPropertyString("vo", "null") }
+                    runCatching { MPVLib.setOptionString("force-window", "no") }
+                    runCatching { MPVLib.detachSurface() }
+                    runCatching { MPVLib.destroy() }
+                    owner = null
+                }
+            }
+        }
+        if (sync) {
+            doDestroy()
+        } else {
+            commands.execute(doDestroy)
         }
     }
 
@@ -349,7 +369,10 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     private val paused = mutableStateOf(false)
     /** Opening, data, seek and length waits: the rules live in [PlaybackGate]. */
     private val waits = mutableStateOf(PlaybackGate.View())
-    private val gate = PlaybackGate { waits.value = it }
+    private val gate = PlaybackGate { view ->
+        waits.value = view
+        runCatching { (application as WebtorApp).mesh.setPlaybackBuffering(view.buffering) }
+    }
     private fun obey(commands: List<PlaybackGate.Command>?) = commands?.forEach { c ->
         mpvSend { MPVLib.setPropertyBoolean("pause", c == PlaybackGate.Command.PAUSE) }
     }
@@ -411,14 +434,22 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 
         readIntent(intent)
         if (isFinishing) return // no video to play
+        initMediaSessionAndAudioFocus()
         startMpv()
         androidx.core.content.ContextCompat.registerReceiver(this, pipReceiver, android.content.IntentFilter(pipAction),
             androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
-        // While the small window plays over the library, keep the card's "Left off" current.
+        androidx.core.content.ContextCompat.registerReceiver(
+            this,
+            becomingNoisyReceiver,
+            android.content.IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        // Periodic bookmark autosave during active playback (PiP and fullscreen) so a kill or
+        // battery drain never loses the user's place.
         lifecycleScope.launch {
             while (alive && !finishing) {
-                kotlinx.coroutines.delay(10_000)
-                if (inPip.value && !paused.value) savePosition()
+                kotlinx.coroutines.delay(if (inPip.value) 10_000L else 20_000L)
+                if (!paused.value) savePosition()
             }
         }
 
@@ -496,12 +527,21 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                             }
                             if (!full) {
                                 // The detail page sits below the video on phones and to the right on landscape tablets.
-                                val ui by app.session.ui.collectAsState()
-                                val entry = ui.library.find { it.key == detailKey }
+                                val detailSliceFlow = remember(detailKey) {
+                                    app.session.ui
+                                        .map { s -> Triple(s.library.find { it.key == detailKey }, s.error, s.deleteRequest) }
+                                        .distinctUntilChanged()
+                                }
+                                val detailSlice by detailSliceFlow.collectAsState(
+                                    initial = app.session.ui.value.let { s -> Triple(s.library.find { it.key == detailKey }, s.error, s.deleteRequest) },
+                                )
+                                val entry = detailSlice.first
+                                val detailError = detailSlice.second
+                                val deleteRequest = detailSlice.third
                                 Box(Modifier.background(MaterialTheme.colorScheme.background)) {
                                     if (entry != null) TorrentFilesScreen(
                                         entry = entry,
-                                        error = ui.error,
+                                        error = detailError,
                                         onBack = ::back,
                                         onPlay = ::playFile,
                                         onToggleFile = { index -> app.session.toggleDownloadFile(entry.key, index) },
@@ -545,19 +585,20 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                                                         color = MaterialTheme.colorScheme.onBackground,
                                                     )
                                                     related.forEach { card ->
-                                                        val preview = remember(card.infoHash, card.thumbBase64) {
-                                                            card.decodePreviewThumbnail()
-                                                        }
-                                                        val hd by produceState(
+                                                        val bmp by produceState(
                                                             initialValue = app.mesh.cachedHighResThumb(card.infoHash),
                                                             card.infoHash,
                                                             card.hasHighResThumb,
+                                                            card.thumbBase64,
                                                         ) {
-                                                            if (card.hasHighResThumb) {
-                                                                value = app.mesh.loadHighResThumb(card.infoHash)
+                                                            if (value == null) {
+                                                                value = withContext(Dispatchers.IO) {
+                                                                    (if (card.hasHighResThumb) app.mesh.loadHighResThumb(card.infoHash) else null)
+                                                                        ?: card.decodePreviewThumbnail()
+                                                                }
                                                             }
                                                         }
-                                                        val bmp = hd ?: preview
+                                                        val imageBitmap = remember(bmp) { bmp?.asImageBitmap() }
                                                         val seeds = card.seedersCount.coerceAtLeast(card.holdersCount)
                                                         Row(
                                                             verticalAlignment = Alignment.CenterVertically,
@@ -579,9 +620,9 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                                                                     .background(MaterialTheme.colorScheme.surfaceVariant),
                                                                 contentAlignment = Alignment.Center,
                                                             ) {
-                                                                if (bmp != null) {
+                                                                if (imageBitmap != null) {
                                                                     Image(
-                                                                        bitmap = bmp.asImageBitmap(),
+                                                                        bitmap = imageBitmap,
                                                                         contentDescription = null,
                                                                         contentScale = ContentScale.Crop,
                                                                         modifier = Modifier.fillMaxSize(),
@@ -642,7 +683,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                                         }),
                                     )
                                 }
-                                ui.deleteRequest?.takeIf { it.key == detailKey }?.let { req ->
+                                deleteRequest?.takeIf { it.key == detailKey }?.let { req ->
                                     DeleteDialog(
                                         title = req.title,
                                         onKeepFiles = {
@@ -758,7 +799,9 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         lock.write {
             // A previous player still open (e.g. left in picture in picture) must let go first.
             // Close it as well: with its mpv gone it could only show a dead, frozen window.
-            owner?.takeIf { it !== this }?.let { if (it.isFinishing) it.teardown() else it.finish() }
+            owner?.takeIf { it !== this }?.let { if (it.isFinishing) it.teardown(sync = true) else it.finish() }
+            // Ensure any previous async teardown has finished before creating a new process-wide libmpv.
+            owner?.takeIf { it !== this }?.teardown(sync = true)
             MPVLib.create(applicationContext)
             owner = this
             alive = true
@@ -819,6 +862,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
             "video-params/aspect" to MPVLib.MPV_FORMAT_DOUBLE,
             "video-params/dw" to MPVLib.MPV_FORMAT_INT64,
             "video-params/dh" to MPVLib.MPV_FORMAT_INT64,
+            "container-fps" to MPVLib.MPV_FORMAT_DOUBLE,
             "demuxer-cache-time" to MPVLib.MPV_FORMAT_DOUBLE,
             "pause" to MPVLib.MPV_FORMAT_FLAG,
             "paused-for-cache" to MPVLib.MPV_FORMAT_FLAG,
@@ -843,6 +887,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     }
 
     private var filesLoaded = false
+    @Volatile private var controlsVisible = true
 
     /** Open the files once a surface is attached. Off the main thread, as mpvEx does, so a slow stream never freezes the UI. */
     private var loadJob: kotlinx.coroutines.Job? = null
@@ -866,12 +911,14 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                 MPVLib.setOptionString("force-window", "yes")
                 MPVLib.setPropertyString("vo", "gpu")
             } ?: return
+            if (videoFps > 1f) applySurfaceFrameRate(videoFps)
             loadFilesOnce()
         }
         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
             mpv { MPVLib.setPropertyString("android-surface-size", "${width}x$height") }
         }
         override fun surfaceDestroyed(holder: SurfaceHolder) {
+            applySurfaceFrameRate(0f)
             mpv {
                 MPVLib.setPropertyString("vo", "null")
                 MPVLib.setOptionString("force-window", "no")
@@ -893,25 +940,41 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         if (!alive) return
         when (property) {
             "video-params/aspect" -> videoAspect = value
-            // mpv reports this every frame; redrawing the controls that often costs CPU,
-            // most of all in picture in picture where they are hidden. Small steps are enough.
+            "container-fps" -> {
+                if (value in 1.0..120.0) {
+                    videoFps = value.toFloat()
+                    runOnUiThread { applySurfaceFrameRate(videoFps) }
+                }
+            }
+            // mpv reports these every frame/packet; redrawing controls that often wastes CPU & battery,
+            // especially when controls are hidden or in PiP.
             "time-pos" -> {
-                val step = if (inPip.value) 1.0 else 0.25
+                val step = if (inPip.value || !controlsVisible) 1.0 else 0.25
                 if (kotlin.math.abs(value - position.doubleValue) >= step) position.doubleValue = value
             }
             "duration" -> runOnUiThread {
                 if (!alive) return@runOnUiThread
                 duration.doubleValue = value
                 if (value > 0) android.util.Log.i("webtor-player", "length on screen: $value s")
-                if (value > 0) { reportLength(); obey(gate.lengthKnown(value)) }
+                if (value > 0) { reportLength(); obey(gate.lengthKnown(value)); updateMediaSessionMetadata() }
             }
-            "demuxer-cache-time" -> cached.doubleValue = value
+            "demuxer-cache-time" -> {
+                val step = if (inPip.value || !controlsVisible) 2.0 else 0.5
+                if (kotlin.math.abs(value - cached.doubleValue) >= step) cached.doubleValue = value
+            }
         }
     }
     override fun eventProperty(property: String, value: Boolean) {
         if (!alive) return
         when (property) {
-            "pause" -> { paused.value = value; runOnUiThread { updatePip() } }
+            "pause" -> {
+                paused.value = value
+                runOnUiThread {
+                    if (!value) requestAudioFocus()
+                    updatePip()
+                    updateMediaSessionState()
+                }
+            }
             "paused-for-cache" -> gate.cacheWait(value)
             "seeking" -> gate.mpvSeeking(value)
             "idle-active" -> if (value && firstFileLoaded) runOnUiThread { if (alive) close() }
@@ -1151,8 +1214,23 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         endHandled = true
         savePosition(atEnd = true)
         val next = playlistPos.intValue + 1
-        if (next >= items.size) { close(); return }
-        nextCard.value = next
+        if (next < items.size) {
+            nextCard.value = next
+            return
+        }
+        // Cross-torrent series continuity: if the next episode exists as a separate torrent
+        // in the user's Library, open it seamlessly instead of closing to the library.
+        val app = application as WebtorApp
+        val currentEntry = torrentKey?.let { k -> app.session.ui.value.library.find { it.key == k } }
+        val currentName = items.getOrNull(playlistPos.intValue)?.name
+        val nextEntry = currentEntry?.let { findNextEpisodeInLibrary(it, currentName, app.session.ui.value.library) }
+        if (nextEntry != null) {
+            if (pageMode) showPageFor(nextEntry.key)
+            close()
+            app.session.play(nextEntry, seriesResumeIndex(nextEntry))
+            return
+        }
+        close()
     }
 
     private fun close() {
@@ -1167,6 +1245,130 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         }
         setResult(Activity.RESULT_OK, result)
         finish()
+    }
+
+    // ---- MediaSession, AudioFocus, Headphone Unplug & Native Refresh-Rate Matching ----
+
+    @Volatile private var videoFps = 0f
+    private var mediaSession: MediaSession? = null
+    private var audioManager: AudioManager? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private var resumeAfterFocusLoss = false
+
+    private val becomingNoisyReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && !paused.value) {
+                mpvSend { MPVLib.setPropertyBoolean("pause", true) }
+            }
+        }
+    }
+
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                resumeAfterFocusLoss = false
+                if (!paused.value) mpvSend { MPVLib.setPropertyBoolean("pause", true) }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                resumeAfterFocusLoss = !paused.value
+                if (!paused.value) mpvSend { MPVLib.setPropertyBoolean("pause", true) }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                mpvSend { MPVLib.setPropertyInt("volume", 30) }
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                mpvSend {
+                    MPVLib.setPropertyInt("volume", 100)
+                    if (resumeAfterFocusLoss) MPVLib.setPropertyBoolean("pause", false)
+                }
+                resumeAfterFocusLoss = false
+            }
+        }
+    }
+
+    private fun initMediaSessionAndAudioFocus() {
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        audioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build(),
+            )
+            .setAcceptsDelayedFocusGain(true)
+            .setOnAudioFocusChangeListener(audioFocusListener)
+            .build()
+        mediaSession = MediaSession(this, "TorTubePlayer").apply {
+            setCallback(object : MediaSession.Callback() {
+                override fun onPlay() { if (paused.value) togglePause() }
+                override fun onPause() { if (!paused.value) togglePause() }
+                override fun onSkipToNext() { next() }
+                override fun onSkipToPrevious() { previous() }
+                override fun onFastForward() { seekBy(10) }
+                override fun onRewind() { seekBy(-10) }
+                override fun onSeekTo(pos: Long) { seekTo(pos / 1000.0) }
+            })
+            isActive = true
+        }
+        updateMediaSessionMetadata()
+        updateMediaSessionState()
+    }
+
+    private fun requestAudioFocus() {
+        val am = audioManager ?: return
+        val req = audioFocusRequest ?: return
+        runCatching { am.requestAudioFocus(req) }
+    }
+
+    private fun abandonAudioFocus() {
+        val am = audioManager ?: return
+        val req = audioFocusRequest ?: return
+        runCatching { am.abandonAudioFocusRequest(req) }
+    }
+
+    private fun updateMediaSessionMetadata() {
+        val session = mediaSession ?: return
+        val durMs = (duration.doubleValue * 1000.0).toLong().coerceAtLeast(0L)
+        val meta = MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_TITLE, title.value)
+            .apply { if (durMs > 0L) putLong(MediaMetadata.METADATA_KEY_DURATION, durMs) }
+            .build()
+        runCatching { session.setMetadata(meta) }
+    }
+
+    private fun updateMediaSessionState() {
+        val session = mediaSession ?: return
+        val stateCode = if (paused.value) PlaybackState.STATE_PAUSED else PlaybackState.STATE_PLAYING
+        val actions = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+            PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SEEK_TO or
+            PlaybackState.ACTION_FAST_FORWARD or PlaybackState.ACTION_REWIND or
+            (if (playlistPos.intValue + 1 < items.size) PlaybackState.ACTION_SKIP_TO_NEXT else 0L) or
+            (if (playlistPos.intValue > 0) PlaybackState.ACTION_SKIP_TO_PREVIOUS else 0L)
+        val posMs = (position.doubleValue * 1000.0).toLong().coerceAtLeast(0L)
+        val state = PlaybackState.Builder()
+            .setActions(actions)
+            .setState(stateCode, posMs, if (paused.value) 0f else 1f)
+            .build()
+        runCatching { session.setPlaybackState(state) }
+    }
+
+    /**
+     * Native Refresh-Rate Matching (Android 11+): hints the Surface's exact video frame rate
+     * (e.g. 23.976 / 24 / 25 / 30 / 60 fps) using seamless switching on Android 12+ to eliminate
+     * 3:2 pulldown judder without black-screen flicker.
+     */
+    private fun applySurfaceFrameRate(fps: Float) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val surface = videoView?.holder?.surface ?: return
+        if (!surface.isValid) return
+        runCatching {
+            val compat = if (fps > 0f) Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE else Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                surface.setFrameRate(fps, compat, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+            } else {
+                surface.setFrameRate(fps, compat)
+            }
+        }
     }
 
     // ---- Picture in picture ----
@@ -1326,6 +1528,13 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         }
         if (pageMode) runCatching { orientationListener.disable() }
         runCatching { unregisterReceiver(pipReceiver) }
+        runCatching { unregisterReceiver(becomingNoisyReceiver) }
+        abandonAudioFocus()
+        runCatching {
+            mediaSession?.isActive = false
+            mediaSession?.release()
+            mediaSession = null
+        }
         teardown()
         super.onDestroy()
     }
@@ -1521,12 +1730,6 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         LaunchedEffect(skipTick) {
             if (skipSide != 0) { delay(PlayerGestures.STREAK_MS); skipSide = 0; skipTotal = 0 }
         }
-        LaunchedEffect(Unit) {
-            while (true) {
-                withContext(Dispatchers.IO) { refreshTorrentInfo() }
-                delay(1000)
-            }
-        }
 
         /**
          * While dragging: show where it lands and move the picture like a normal
@@ -1559,8 +1762,17 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
             }
         }
 
-        // Loading: waiting for data while playing, for the length, or for a seek (paused or not).
         val spinning = wait.spinning(paused = isPaused, scrubbing = scrubOrigin != null || sliderDragging)
+        val pipNow by inPip
+        SideEffect { controlsVisible = controls }
+        LaunchedEffect(controls, spinning, pipNow) {
+            if (pipNow) return@LaunchedEffect
+            val pollMs = if (controls || spinning) 1_000L else 15_000L
+            while (true) {
+                withContext(Dispatchers.IO) { refreshTorrentInfo() }
+                delay(pollMs)
+            }
+        }
         Box(
             Modifier.fillMaxSize()
                 .background(Color.Black)
@@ -1633,18 +1845,21 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
             ) {
                 if (BuildConfig.PERSONAL && value == null && backdropHash != null) {
                     val mesh = (application as WebtorApp).mesh
-                    value = mesh.loadHighResThumb(backdropHash)
-                        ?: mesh.getCard(backdropHash)?.decodePreviewThumbnail()
+                    value = withContext(Dispatchers.IO) {
+                        mesh.loadHighResThumb(backdropHash)
+                            ?: mesh.getCard(backdropHash)?.decodePreviewThumbnail()
+                    }
                 }
             }
+            val backdropImage = remember(backdropThumb) { backdropThumb?.asImageBitmap() }
             AnimatedVisibility(
-                visible = backdropThumb != null && duration.doubleValue <= 0.0 && position.doubleValue <= 0.25,
+                visible = backdropImage != null && duration.doubleValue <= 0.0 && position.doubleValue <= 0.25,
                 enter = fadeIn(),
                 exit = fadeOut(),
             ) {
-                backdropThumb?.let { bmp ->
+                backdropImage?.let { bmp ->
                     Image(
-                        bitmap = bmp.asImageBitmap(),
+                        bitmap = bmp,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),

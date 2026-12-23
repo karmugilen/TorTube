@@ -1,12 +1,15 @@
 package kar.tortube.mesh
 
 import android.util.Log
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
@@ -23,6 +26,8 @@ import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Non-BitTorrent-UDP global signaling over **WSS (WebSocket Secure, TLS Port 443)** using
@@ -44,13 +49,17 @@ class WssSwarmSignaler(
     private val random = SecureRandom()
     private val running = AtomicBoolean(false)
     private val paused = AtomicBoolean(false)
+    private val offline = AtomicBoolean(false)
+    private val lowPower = AtomicBoolean(false)
     private val sockets = ConcurrentHashMap<String, WebSocket>()
     private val jobs = ConcurrentHashMap<String, Job>()
+    private var auxJob: Job = SupervisorJob()
+    private val wakeSignal = AtomicReference(CompletableDeferred<Unit>())
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.SECONDS) // Required for persistent WebSockets
-        .pingInterval(25, TimeUnit.SECONDS)
+        .pingInterval(55, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
@@ -66,8 +75,21 @@ class WssSwarmSignaler(
 
     @Volatile private var pendingAnnouncePayloads: List<String> = emptyList()
 
+    private fun signalStateChange() {
+        wakeSignal.getAndSet(CompletableDeferred()).complete(Unit)
+    }
+
+    private fun closeAllSockets(reason: String) {
+        val snapshot = sockets.entries.toList()
+        sockets.clear()
+        for ((_, ws) in snapshot) {
+            runCatching { ws.close(1000, reason) }
+        }
+    }
+
     fun start(initialPayloadsProvider: () -> List<String>) {
         if (!running.compareAndSet(false, true)) return
+        auxJob = SupervisorJob()
         pendingAnnouncePayloads = initialPayloadsProvider()
         for (url in RELAYS) {
             jobs[url] = scope.launch(Dispatchers.IO) {
@@ -78,10 +100,31 @@ class WssSwarmSignaler(
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
+        signalStateChange()
+        auxJob.cancel()
         jobs.values.forEach { it.cancel() }
         jobs.clear()
-        sockets.values.forEach { runCatching { it.close(1000, "shutdown") } }
-        sockets.clear()
+        closeAllSockets("shutdown")
+    }
+
+    fun setLowPowerMode(enabled: Boolean) {
+        if (lowPower.getAndSet(enabled) != enabled) {
+            signalStateChange()
+        }
+    }
+
+    fun setNetworkOnline(isOnline: Boolean, networkSwitched: Boolean = false) {
+        val wasOffline = offline.getAndSet(!isOnline)
+        if (!isOnline) {
+            closeAllSockets("offline")
+            signalStateChange()
+        } else if (wasOffline || networkSwitched) {
+            if (networkSwitched) {
+                // Force clean reconnect on new interface instead of waiting for ping timeout
+                closeAllSockets("network-switch")
+            }
+            signalStateChange()
+        }
     }
 
     fun setPaused(isPaused: Boolean, payloadsProvider: (() -> List<String>)? = null) {
@@ -89,11 +132,14 @@ class WssSwarmSignaler(
         if (prev == isPaused) return
         if (isPaused) {
             announceStopped()
+            closeAllSockets("paused")
+            signalStateChange()
         } else if (running.get()) {
             val payloads = payloadsProvider?.invoke()?.take(7) ?: pendingAnnouncePayloads
             if (payloads.isNotEmpty()) {
-                announcePayloads(payloads)
+                pendingAnnouncePayloads = payloads.take(MAX_OFFERS_PER_ANNOUNCE)
             }
+            signalStateChange()
         }
     }
 
@@ -147,9 +193,9 @@ class WssSwarmSignaler(
             }
         }
         if (shardRoomHash != globalRoomHash) {
-            scope.launch(Dispatchers.IO) {
+            scope.launch(Dispatchers.IO + auxJob) {
                 delay(250)
-                if (!running.get() || paused.get()) return@launch
+                if (!running.get() || paused.get() || offline.get()) return@launch
                 val shardPacket = buildAnnounceWithOffers(pendingAnnouncePayloads, shardRoomHash)
                 for ((url, ws) in sockets) {
                     if (!ws.send(shardPacket)) {
@@ -197,21 +243,27 @@ class WssSwarmSignaler(
     private suspend fun maintainRelay(url: String, payloadsProvider: () -> List<String>) {
         var backoffMs = 2_000L
         while (scope.isActive && running.get()) {
-            val closed = AtomicBoolean(false)
-            var openedAtMs = 0L
+            // Suspend with ZERO wakeups while paused or offline
+            while (scope.isActive && running.get() && (paused.get() || offline.get())) {
+                wakeSignal.get().await()
+            }
+            if (!scope.isActive || !running.get()) break
+
+            val closedSignal = CompletableDeferred<Unit>()
+            val openedAtMs = AtomicLong(0L)
             val request = Request.Builder().url(url).build()
             val ws = client.newWebSocket(
                 request,
                 object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
-                        openedAtMs = System.currentTimeMillis()
+                        openedAtMs.set(System.currentTimeMillis())
                         sockets[url] = webSocket
                         val payloads = payloadsProvider().ifEmpty { pendingAnnouncePayloads }.take(MAX_OFFERS_PER_ANNOUNCE)
                         webSocket.send(buildAnnounceWithOffers(payloads, globalRoomHash))
                         if (shardRoomHash != globalRoomHash) {
-                            scope.launch(Dispatchers.IO) {
+                            scope.launch(Dispatchers.IO + auxJob) {
                                 delay(300)
-                                if (sockets[url] === webSocket && !paused.get()) {
+                                if (sockets[url] === webSocket && !paused.get() && !offline.get()) {
                                     webSocket.send(buildAnnounceWithOffers(payloads, shardRoomHash))
                                 }
                             }
@@ -225,52 +277,66 @@ class WssSwarmSignaler(
 
                     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                         Log.w(TAG, "WSS closing ($code $reason): $url")
-                        sockets.remove(url)
-                        closed.set(true)
+                        sockets.remove(url, webSocket)
+                        closedSignal.complete(Unit)
                     }
 
                     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                        sockets.remove(url)
-                        closed.set(true)
+                        sockets.remove(url, webSocket)
+                        closedSignal.complete(Unit)
                     }
 
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                         Log.w(TAG, "WSS failure (${t.javaClass.simpleName}: ${t.message}): $url")
-                        sockets.remove(url)
-                        closed.set(true)
+                        sockets.remove(url, webSocket)
+                        closedSignal.complete(Unit)
                     }
                 },
             )
-            // Keep periodic re-announces flowing while connected and not paused
-            var elapsed = 0L
-            while (scope.isActive && running.get() && !closed.get()) {
-                delay(5_000)
-                if (openedAtMs > 0L && System.currentTimeMillis() - openedAtMs >= 15_000L) {
+            // Event-driven wait: sleeps for the full announce interval (zero 5s polling!)
+            // and wakes immediately if the socket closes or pause/offline state changes.
+            var lastAnnounceAt = System.currentTimeMillis()
+            while (scope.isActive && running.get() && !closedSignal.isCompleted && !paused.get() && !offline.get()) {
+                val interval = if (lowPower.get()) ANNOUNCE_INTERVAL_LOW_POWER_MS else ANNOUNCE_INTERVAL_MS
+                val waitMs = (interval - (System.currentTimeMillis() - lastAnnounceAt)).coerceAtLeast(1_000L)
+                val sig = wakeSignal.get()
+                withTimeoutOrNull(waitMs) {
+                    kotlinx.coroutines.selects.select<Unit> {
+                        closedSignal.onAwait {}
+                        sig.onAwait {}
+                    }
+                }
+                val opened = openedAtMs.get()
+                if (opened > 0L && System.currentTimeMillis() - opened >= 15_000L) {
                     backoffMs = 2_000L
                 }
-                if (paused.get()) {
-                    elapsed = 0L
-                    continue
-                }
-                elapsed += 5_000
-                if (elapsed >= ANNOUNCE_INTERVAL_MS && sockets[url] === ws) {
-                    elapsed = 0L
+                if (closedSignal.isCompleted || paused.get() || offline.get() || !running.get()) break
+                val now = System.currentTimeMillis()
+                val curInterval = if (lowPower.get()) ANNOUNCE_INTERVAL_LOW_POWER_MS else ANNOUNCE_INTERVAL_MS
+                if (now - lastAnnounceAt >= curInterval && sockets[url] === ws) {
+                    lastAnnounceAt = now
                     val payloads = payloadsProvider().take(MAX_OFFERS_PER_ANNOUNCE)
                     if (payloads.isNotEmpty()) {
                         ws.send(buildAnnounceWithOffers(payloads, globalRoomHash))
                         if (shardRoomHash != globalRoomHash) {
                             delay(300)
-                            if (sockets[url] === ws && !paused.get()) {
+                            if (sockets[url] === ws && !paused.get() && !offline.get()) {
                                 ws.send(buildAnnounceWithOffers(payloads, shardRoomHash))
                             }
                         }
                     }
                 }
             }
+            sockets.remove(url, ws)
             runCatching { ws.cancel() }
             if (!running.get()) break
-            delay(backoffMs)
-            backoffMs = (backoffMs * 2).coerceAtMost(15_000L)
+            if (paused.get() || offline.get()) {
+                backoffMs = 2_000L
+                continue
+            }
+            val sig = wakeSignal.get()
+            withTimeoutOrNull(backoffMs) { sig.await() }
+            backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
         }
     }
 
@@ -337,7 +403,9 @@ class WssSwarmSignaler(
     companion object {
         private const val TAG = "WssSwarmSignaler"
         const val SDP_PREFIX = "TTv2:"
-        private const val ANNOUNCE_INTERVAL_MS = 20_000L
+        private const val ANNOUNCE_INTERVAL_MS = 60_000L
+        private const val ANNOUNCE_INTERVAL_LOW_POWER_MS = 180_000L
+        private const val MAX_BACKOFF_MS = 120_000L
         private const val MAX_OFFERS_PER_ANNOUNCE = 2
         // tracker.webtorrent.dev closes with RFC 6455 code 1009 (Message Too Big) above ~16 KB.
         // Keeping every announce packet strictly <= 14 KB keeps ALL relays 100% permanently open.

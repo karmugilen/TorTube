@@ -150,8 +150,8 @@ android {
         // Flavors below set applicationId (com.karmugilen.tortube vs com.karmugilen.tortube.personal).
         minSdk = 26
         targetSdk = 36
-        versionCode = 6
-        versionName = "1.0.5"
+        versionCode = 7
+        versionName = "1.0.6"
         buildConfigField("boolean", "SHOW_PEER_COUNT", showPeerCount.toString())
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
@@ -262,6 +262,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
 
     // Built-in torrent search engine (adapted from prajwalch/TorrentSearch, MIT)
     implementation("io.ktor:ktor-client-core:3.0.3")

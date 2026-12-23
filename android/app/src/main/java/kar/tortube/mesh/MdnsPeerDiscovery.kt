@@ -25,6 +25,7 @@ class MdnsPeerDiscovery(
         runCatching { context.applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager }.getOrNull()
     private val running = AtomicBoolean(false)
     private val resolving = ConcurrentHashMap.newKeySet<String>()
+    private val activeCallbacks = ConcurrentHashMap<String, Any>()
     private var registrationListener: NsdManager.RegistrationListener? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
 
@@ -68,7 +69,9 @@ class MdnsPeerDiscovery(
             }
 
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-                serviceInfo.serviceName?.let { resolving.remove(it) }
+                val name = serviceInfo.serviceName ?: return
+                resolving.remove(name)
+                unregisterCallback(mgr, name)
             }
 
             override fun onDiscoveryStopped(serviceType: String) = Unit
@@ -82,38 +85,52 @@ class MdnsPeerDiscovery(
         runCatching { mgr.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discListener) }
     }
 
+    private fun unregisterCallback(mgr: NsdManager, name: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val cb = activeCallbacks.remove(name) as? NsdManager.ServiceInfoCallback ?: return
+            runCatching { mgr.unregisterServiceInfoCallback(cb) }
+        }
+    }
+
     @Suppress("DEPRECATION")
     private fun resolveService(mgr: NsdManager, serviceInfo: NsdServiceInfo, name: String) {
         val udpPort = name.substringAfterLast('-', "").toIntOrNull() ?: 0
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             runCatching {
-                mgr.registerServiceInfoCallback(
-                    serviceInfo,
-                    { it.run() },
-                    object : NsdManager.ServiceInfoCallback {
-                        override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
-                            resolving.remove(name)
-                        }
+                val cb = object : NsdManager.ServiceInfoCallback {
+                    override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                        activeCallbacks.remove(name, this)
+                        resolving.remove(name)
+                    }
 
-                        override fun onServiceUpdated(resolved: NsdServiceInfo) {
-                            val host = resolved.hostAddresses.firstOrNull { !it.isLoopbackAddress && !it.isAnyLocalAddress }
-                            val tcp = resolved.port
-                            if (host != null && tcp in 1..65535) {
-                                val targetUdp = if (udpPort in 1..65535) udpPort else tcp
-                                onPeerDiscovered(InetSocketAddress(host, targetUdp), tcp)
-                            }
-                            runCatching { mgr.unregisterServiceInfoCallback(this) }
-                            resolving.remove(name)
+                    override fun onServiceUpdated(resolved: NsdServiceInfo) {
+                        val host = resolved.hostAddresses.firstOrNull { !it.isLoopbackAddress && !it.isAnyLocalAddress }
+                        val tcp = resolved.port
+                        if (host != null && tcp in 1..65535) {
+                            val targetUdp = if (udpPort in 1..65535) udpPort else tcp
+                            onPeerDiscovered(InetSocketAddress(host, targetUdp), tcp)
                         }
+                        activeCallbacks.remove(name, this)
+                        runCatching { mgr.unregisterServiceInfoCallback(this) }
+                        resolving.remove(name)
+                    }
 
-                        override fun onServiceLost() {
-                            resolving.remove(name)
-                        }
+                    override fun onServiceLost() {
+                        activeCallbacks.remove(name, this)
+                        runCatching { mgr.unregisterServiceInfoCallback(this) }
+                        resolving.remove(name)
+                    }
 
-                        override fun onServiceInfoCallbackUnregistered() = Unit
-                    },
-                )
-            }.onFailure { resolving.remove(name) }
+                    override fun onServiceInfoCallbackUnregistered() {
+                        activeCallbacks.remove(name, this)
+                    }
+                }
+                activeCallbacks[name] = cb
+                mgr.registerServiceInfoCallback(serviceInfo, { it.run() }, cb)
+            }.onFailure {
+                activeCallbacks.remove(name)
+                resolving.remove(name)
+            }
         } else {
             runCatching {
                 mgr.resolveService(
@@ -145,6 +162,12 @@ class MdnsPeerDiscovery(
         discoveryListener?.let { runCatching { mgr.stopServiceDiscovery(it) } }
         registrationListener = null
         discoveryListener = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            activeCallbacks.values.forEach { cb ->
+                (cb as? NsdManager.ServiceInfoCallback)?.let { runCatching { mgr.unregisterServiceInfoCallback(it) } }
+            }
+        }
+        activeCallbacks.clear()
         resolving.clear()
     }
 

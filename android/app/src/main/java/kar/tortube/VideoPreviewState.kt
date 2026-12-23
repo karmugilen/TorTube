@@ -30,8 +30,8 @@ fun rememberVideoPreviews(entry: DownloadEntry, fileIndex: Int? = null): List<Bi
                 // Paused fetches nothing new, but the engine may still be reading
                 // the saved frames (Direct Play cache or downloaded pieces): look until they show.
                 if (current.paused && next.isNotEmpty()) break
-                // Waiting for the engine's keyframe: look again soon.
-                delay(if (next.isEmpty()) (if (current.paused) 5_000L else 1_500L) else 4_000L)
+                // Waiting for the engine's keyframe: look again soon; once frames exist, match LIVE_REFRESH_MS.
+                delay(if (next.isEmpty()) (if (current.paused) 5_000L else 1_500L) else 12_000L)
             }
         }
     }

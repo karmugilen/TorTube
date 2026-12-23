@@ -118,13 +118,9 @@ fun SearchScreen(
     val snackbar = remember { SnackbarHostState() }
     val colors = MaterialTheme.colorScheme
     val appLogoBitmap = remember(context) {
-        runCatching {
-            context.packageManager
-                .getApplicationIcon(context.applicationInfo)
-                .toBitmap(96, 96)
-                .asImageBitmap()
-        }.getOrNull()
-    }
+        (context.applicationContext as? kar.tortube.WebtorApp)?.appIcon
+            ?: kotlinx.coroutines.flow.MutableStateFlow(null)
+    }.collectAsState().value
 
     val safeMode by engine.safeMode.collectAsState()
     val enabledIds by engine.enabledIds.collectAsState()
@@ -134,7 +130,6 @@ fun SearchScreen(
     val favorites by engine.favorites.collectAsState()
     val hiddenIds by engine.hiddenIds.collectAsState()
     val favoriteIds = remember(favorites) { favorites.mapTo(hashSetOf()) { it.id } }
-    val allMeshCards by (mesh?.cards ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
     val meshSharingEnabled by (mesh?.sharingEnabled ?: remember { kotlinx.coroutines.flow.MutableStateFlow(true) }).collectAsState()
 
     var queryInput by rememberSaveable { mutableStateOf("") }
@@ -222,33 +217,55 @@ fun SearchScreen(
         }
         activeQuery = trimmed
         engine.recordHistory(trimmed)
-        // 0 ms instant results from cached prior searches while live providers race (personal build)
-        cachedSeedTorrents = if (kar.tortube.BuildConfig.PERSONAL) {
-            engine.instantCachedMatches(trimmed, category)
-        } else {
-            emptyList()
-        }
-        val localMesh = mesh?.searchMesh(trimmed, safeMode) { remoteCard ->
-            val t = remoteCard.toTorrent()
-            if (MediaMetadataParser.isLikelyVideo(t.name, t.category)) {
-                scope.launch {
-                    if (meshTorrents.none { it.id == t.id }) {
-                        meshTorrents = listOf(t) + meshTorrents
-                    }
-                }
-            }
-        }?.map { it.toTorrent() }
-            ?.filter { MediaMetadataParser.isLikelyVideo(it.name, it.category) }
-            .orEmpty()
-        meshTorrents = localMesh
-        if (!kar.tortube.BuildConfig.PERSONAL) {
-            isLoading = false
-            progress = SearchProgress()
-            return
-        }
-        isLoading = true
         progress = SearchProgress()
+        isLoading = kar.tortube.BuildConfig.PERSONAL
+        val searchSessionId = System.nanoTime()
+        val pendingRemote = java.util.concurrent.ConcurrentLinkedQueue<Torrent>()
+        val flushScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+
         activeJob = scope.launch {
+            // Run SQLite FTS4 + cached search off the main thread so tapping Search never drops a frame
+            val (seedMatches, localMesh) = withContext(Dispatchers.IO) {
+                val cached = if (kar.tortube.BuildConfig.PERSONAL) {
+                    engine.instantCachedMatches(trimmed, category)
+                } else {
+                    emptyList()
+                }
+                val local = mesh?.searchMesh(trimmed, safeMode) { remoteCard ->
+                    val t = remoteCard.toTorrent()
+                    if (MediaMetadataParser.isLikelyVideo(t.name, t.category)) {
+                        pendingRemote.add(t)
+                        if (flushScheduled.compareAndSet(false, true)) {
+                            scope.launch {
+                                kotlinx.coroutines.delay(180L)
+                                flushScheduled.set(false)
+                                val batch = ArrayList<Torrent>()
+                                while (true) {
+                                    val item = pendingRemote.poll() ?: break
+                                    batch.add(item)
+                                }
+                                if (batch.isNotEmpty() && activeQuery == trimmed) {
+                                    val existingIds = meshTorrents.mapTo(HashSet(meshTorrents.size + batch.size)) { it.id }
+                                    val fresh = batch.filter { existingIds.add(it.id) }
+                                    if (fresh.isNotEmpty()) {
+                                        meshTorrents = fresh + meshTorrents
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }?.map { it.toTorrent() }
+                    ?.filter { MediaMetadataParser.isLikelyVideo(it.name, it.category) }
+                    .orEmpty()
+                cached to local
+            }
+            if (activeQuery != trimmed) return@launch
+            cachedSeedTorrents = seedMatches
+            meshTorrents = localMesh
+            if (!kar.tortube.BuildConfig.PERSONAL) {
+                isLoading = false
+                return@launch
+            }
             try {
                 engine.search(trimmed, category).collect { p ->
                     progress = p
@@ -278,7 +295,8 @@ fun SearchScreen(
         rawTorrents.map { it.providerName }.distinct().sorted()
     }
 
-    val taste = remember(library, favorites, history) {
+    val libraryIdentity = remember(library) { library.map { it.key to it.title } }
+    val taste = remember(libraryIdentity, favorites, history) {
         UserTasteProfile.build(library, favorites, history)
     }
 
@@ -1562,10 +1580,10 @@ fun SearchResultCard(
     val magnetHash = remember(torrent.magnetUri) {
         (torrent.magnetUri as? MagnetUri.Available)?.value?.let { MediaMetadataParser.extractInfoHash(it) }
     }
-    val meshCard = remember(isP2p, magnetHash, mesh) {
-        if (isP2p && magnetHash != null) {
-            mesh?.getCard(magnetHash)
-        } else null
+    val meshCard by produceState<MeshVideoCard?>(initialValue = null, isP2p, magnetHash, mesh) {
+        if (isP2p && magnetHash != null && mesh != null) {
+            value = withContext(Dispatchers.IO) { mesh.getCard(magnetHash) }
+        }
     }
     val qualityBadges = remember(meta, meshCard) {
         buildList {

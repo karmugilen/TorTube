@@ -28,19 +28,47 @@ class MeshCatalogDb(
 
     private val cachedCount = AtomicInteger(-1)
 
+    private fun execPragma(db: SQLiteDatabase, pragma: String) {
+        runCatching {
+            db.rawQuery("PRAGMA $pragma", null).use { cur ->
+                while (cur.moveToNext()) { /* drain cursor so SQLite actually executes the PRAGMA */ }
+            }
+        }
+    }
+
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
+        // Must run BEFORE enableWriteAheadLogging() / first page write on a new DB.
+        execPragma(db, "auto_vacuum=INCREMENTAL")
         db.enableWriteAheadLogging()
-        runCatching { db.rawQuery("PRAGMA busy_timeout=5000", null).close() }
-        runCatching { db.rawQuery("PRAGMA synchronous=NORMAL", null).close() }
-        runCatching { db.rawQuery("PRAGMA temp_store=MEMORY", null).close() }
-        runCatching { db.rawQuery("PRAGMA cache_size=-2048", null).close() }
-        runCatching { db.rawQuery("PRAGMA journal_size_limit=8388608", null).close() }
-        runCatching { db.rawQuery("PRAGMA recursive_triggers=ON", null).close() }
+        execPragma(db, "busy_timeout=5000")
+        execPragma(db, "synchronous=NORMAL")
+        execPragma(db, "temp_store=MEMORY")
+        execPragma(db, "cache_size=-2048")
+        execPragma(db, "journal_size_limit=8388608")
+        execPragma(db, "recursive_triggers=ON")
+    }
+
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        // Existing DBs created before v4 had auto_vacuum=NONE because PRAGMA auto_vacuum
+        // is ignored inside onCreate()'s transaction. Migrate them once outside any transaction
+        // so PRAGMA incremental_vacuum actually reclaims freed pages on disk.
+        if (!db.isReadOnly && !db.inTransaction()) {
+            runCatching {
+                val mode = db.rawQuery("PRAGMA auto_vacuum", null).use { cur ->
+                    if (cur.moveToFirst()) cur.getInt(0) else 2
+                }
+                if (mode != 2) {
+                    execPragma(db, "auto_vacuum=INCREMENTAL")
+                    db.execSQL("VACUUM")
+                    Log.i(TAG, "Migrated catalog.db to auto_vacuum=INCREMENTAL")
+                }
+            }.onFailure { Log.w(TAG, "auto_vacuum migration skipped: ${it.message}") }
+        }
     }
 
     override fun onCreate(db: SQLiteDatabase) {
-        runCatching { db.rawQuery("PRAGMA auto_vacuum=INCREMENTAL", null).close() }
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS cards (
@@ -70,6 +98,7 @@ class MeshCatalogDb(
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_cards_updated ON cards(updated_at_ms DESC)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_cards_watchers ON cards(watchers_count DESC, updated_at_ms DESC)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_cards_health ON cards(watchers_count DESC, seeders_count DESC, updated_at_ms DESC)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_cards_seeders ON cards(seeders_count ASC)")
         db.execSQL(
             """
             CREATE VIRTUAL TABLE IF NOT EXISTS cards_fts USING fts4(
@@ -92,7 +121,8 @@ class MeshCatalogDb(
         // so FTS4 can read old.search_text from the content table.
         db.execSQL(
             """
-            CREATE TRIGGER cards_bu BEFORE UPDATE OF search_text ON cards BEGIN
+            CREATE TRIGGER cards_bu BEFORE UPDATE OF search_text ON cards
+            WHEN old.search_text IS NOT new.search_text BEGIN
                 DELETE FROM cards_fts WHERE docid = old.rowid;
             END
             """.trimIndent(),
@@ -106,7 +136,8 @@ class MeshCatalogDb(
         )
         db.execSQL(
             """
-            CREATE TRIGGER cards_au AFTER UPDATE OF search_text ON cards BEGIN
+            CREATE TRIGGER cards_au AFTER UPDATE OF search_text ON cards
+            WHEN old.search_text IS NOT new.search_text BEGIN
                 INSERT INTO cards_fts(docid, search_text) VALUES (new.rowid, new.search_text);
             END
             """.trimIndent(),
@@ -129,6 +160,14 @@ class MeshCatalogDb(
             runCatching {
                 db.execSQL("CREATE INDEX IF NOT EXISTS idx_cards_health ON cards(watchers_count DESC, seeders_count DESC, updated_at_ms DESC)")
             }
+        }
+        if (oldVersion < 4) {
+            runCatching {
+                db.execSQL("CREATE INDEX IF NOT EXISTS idx_cards_seeders ON cards(seeders_count ASC)")
+            }
+        }
+        if (oldVersion < 5) {
+            createFtsTriggers(db)
         }
     }
 
@@ -302,6 +341,61 @@ class MeshCatalogDb(
         }
     }.getOrDefault(0)
 
+    data class HealthPageCursor(
+        val watchersCount: Int,
+        val seedersCount: Int,
+        val updatedAtMs: Long,
+        val rowId: Long,
+    )
+
+    /**
+     * Keyset-paginated health-ordered page (`watchers DESC, seeders DESC, updated DESC, rowid DESC`)
+     * so scanning 15k–200k cards during Bloom delta sync stays O(N) instead of O(N²) OFFSET scans,
+     * while closing the cursor immediately before any network I/O.
+     */
+    fun getHealthOrderedPageAfter(
+        cursor: HealthPageCursor?,
+        limit: Int,
+    ): Pair<List<MeshVideoCard>, HealthPageCursor?> {
+        if (limit <= 0) return emptyList<MeshVideoCard>() to null
+        val out = ArrayList<MeshVideoCard>(limit)
+        var lastCursor: HealthPageCursor? = null
+        runCatching {
+            val sql: String
+            val args: Array<String>
+            if (cursor == null) {
+                sql = "SELECT $ALL_COLS, rowid FROM cards " +
+                    "ORDER BY watchers_count DESC, seeders_count DESC, updated_at_ms DESC, rowid DESC LIMIT ?"
+                args = arrayOf(limit.toString())
+            } else {
+                sql = "SELECT $ALL_COLS, rowid FROM cards " +
+                    "WHERE (watchers_count < ?) " +
+                    "OR (watchers_count = ? AND seeders_count < ?) " +
+                    "OR (watchers_count = ? AND seeders_count = ? AND updated_at_ms < ?) " +
+                    "OR (watchers_count = ? AND seeders_count = ? AND updated_at_ms = ? AND rowid < ?) " +
+                    "ORDER BY watchers_count DESC, seeders_count DESC, updated_at_ms DESC, rowid DESC LIMIT ?"
+                val w = cursor.watchersCount.toString()
+                val s = cursor.seedersCount.toString()
+                val u = cursor.updatedAtMs.toString()
+                val r = cursor.rowId.toString()
+                args = arrayOf(w, w, s, w, s, u, w, s, u, r, limit.toString())
+            }
+            readableDatabase.rawQuery(sql, args).use { cur ->
+                while (cur.moveToNext()) {
+                    val card = readCard(cur)
+                    out.add(card)
+                    lastCursor = HealthPageCursor(
+                        watchersCount = card.watchersCount,
+                        seedersCount = card.seedersCount,
+                        updatedAtMs = card.updatedAtMs,
+                        rowId = cur.getLong(19),
+                    )
+                }
+            }
+        }
+        return out to lastCursor
+    }
+
     /**
      * Reads one short health-ordered page (`watchers DESC, seeders DESC, updated DESC`)
      * and closes the SQLite cursor immediately before any network I/O so WAL checkpoints
@@ -323,9 +417,27 @@ class MeshCatalogDb(
 
     /** Runs a non-blocking passive WAL checkpoint after bulk delta sync completes. */
     fun checkpointPassive() {
-        runCatching {
-            writableDatabase.rawQuery("PRAGMA wal_checkpoint(PASSIVE)", null).close()
-        }
+        execPragma(writableDatabase, "wal_checkpoint(PASSIVE)")
+    }
+
+    /**
+     * Exact live SQLite data size `(page_count - freelist_count) * page_size`.
+     * Using live pages instead of raw file size guarantees that an un-reclaimed freelist
+     * can never cause repeated eviction loops at the storage budget boundary.
+     */
+    fun liveDataBytes(): Long {
+        return runCatching {
+            val db = readableDatabase
+            val pageCount = db.rawQuery("PRAGMA page_count", null).use { if (it.moveToFirst()) it.getLong(0) else 0L }
+            val freelistCount = db.rawQuery("PRAGMA freelist_count", null).use { if (it.moveToFirst()) it.getLong(0) else 0L }
+            val pageSize = db.rawQuery("PRAGMA page_size", null).use { if (it.moveToFirst()) it.getLong(0) else 4096L }
+            ((pageCount - freelistCount).coerceAtLeast(0L)) * pageSize.coerceAtLeast(512L)
+        }.getOrDefault(0L)
+    }
+
+    /** Reclaims freed pages and truncates WAL on disk (safe to call after bulk deletes). */
+    fun reclaimDiskSpace() {
+        checkpointAndVacuum()
     }
 
     fun delete(infoHash: String): Boolean {
@@ -489,19 +601,47 @@ class MeshCatalogDb(
         val out = ArrayList<String>(cap)
         val total = count()
         if (total <= 0) return@runCatching emptyList()
-        val safeOffset = ((offset % total) + total) % total
-        readableDatabase.rawQuery(
-            "SELECT info_hash FROM cards ORDER BY (CASE WHEN seeders_count = 0 THEN 0 ELSE 1 END) ASC, rowid ASC LIMIT ? OFFSET ?",
-            arrayOf(cap.toString(), safeOffset.toString()),
-        ).use { cur ->
-            while (cur.moveToNext()) out.add(cur.getString(0))
-        }
-        if (out.size < cap && safeOffset > 0) {
+        val unscrapedCount = readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM cards WHERE seeders_count = 0",
+            null,
+        ).use { cur -> if (cur.moveToFirst()) cur.getInt(0) else 0 }
+
+        if (unscrapedCount > 0) {
+            val safeUnscrapedOffset = ((offset % unscrapedCount) + unscrapedCount) % unscrapedCount
             readableDatabase.rawQuery(
-                "SELECT info_hash FROM cards ORDER BY (CASE WHEN seeders_count = 0 THEN 0 ELSE 1 END) ASC, rowid ASC LIMIT ?",
-                arrayOf((cap - out.size).toString()),
+                "SELECT info_hash FROM cards WHERE seeders_count = 0 ORDER BY rowid ASC LIMIT ? OFFSET ?",
+                arrayOf(cap.toString(), safeUnscrapedOffset.toString()),
             ).use { cur ->
                 while (cur.moveToNext()) out.add(cur.getString(0))
+            }
+            if (out.size < cap && safeUnscrapedOffset > 0) {
+                val rem = minOf(cap - out.size, safeUnscrapedOffset)
+                readableDatabase.rawQuery(
+                    "SELECT info_hash FROM cards WHERE seeders_count = 0 ORDER BY rowid ASC LIMIT ?",
+                    arrayOf(rem.toString()),
+                ).use { cur ->
+                    while (cur.moveToNext()) out.add(cur.getString(0))
+                }
+            }
+        }
+        val scrapedCount = total - unscrapedCount
+        if (out.size < cap && scrapedCount > 0) {
+            val need = cap - out.size
+            val safeScrapedOffset = ((offset % scrapedCount) + scrapedCount) % scrapedCount
+            readableDatabase.rawQuery(
+                "SELECT info_hash FROM cards WHERE seeders_count > 0 ORDER BY rowid ASC LIMIT ? OFFSET ?",
+                arrayOf(need.toString(), safeScrapedOffset.toString()),
+            ).use { cur ->
+                while (cur.moveToNext()) out.add(cur.getString(0))
+            }
+            if (out.size < cap && safeScrapedOffset > 0) {
+                val rem = minOf(cap - out.size, safeScrapedOffset)
+                readableDatabase.rawQuery(
+                    "SELECT info_hash FROM cards WHERE seeders_count > 0 ORDER BY rowid ASC LIMIT ?",
+                    arrayOf(rem.toString()),
+                ).use { cur ->
+                    while (cur.moveToNext()) out.add(cur.getString(0))
+                }
             }
         }
         out
@@ -659,10 +799,9 @@ class MeshCatalogDb(
     }
 
     private fun checkpointAndVacuum() {
-        runCatching {
-            writableDatabase.rawQuery("PRAGMA incremental_vacuum(2000)", null).close()
-            writableDatabase.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).close()
-        }
+        val db = writableDatabase
+        execPragma(db, "incremental_vacuum(2000)")
+        execPragma(db, "wal_checkpoint(TRUNCATE)")
     }
 
     private fun toContentValues(card: MeshVideoCard, normalizedHash: String): ContentValues =
@@ -724,7 +863,7 @@ class MeshCatalogDb(
 
     companion object {
         private const val TAG = "MeshCatalogDb"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 5
 
         private const val ALL_COLS =
             "info_hash, title, magnet, size_bytes, category, codec, resolution, is_hdr, " +

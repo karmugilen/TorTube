@@ -50,6 +50,8 @@ import androidx.lifecycle.repeatOnLifecycle
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import kar.tortube.core.PieceTelemetry
 
@@ -80,7 +82,9 @@ fun TorrentFilesScreen(
     val clipboardManager = LocalClipboardManager.current
     val app = context.applicationContext as WebtorApp
     val client = app.engineClient
-    val ghostProMode = app.session.ui.collectAsState().value.ghostProMode
+    val ghostProMode by remember(app) {
+        app.session.ui.map { it.ghostProMode }.distinctUntilChanged()
+    }.collectAsState(initial = app.session.ui.value.ghostProMode)
     var telemetry by remember(entry.key) { mutableStateOf<PieceTelemetry?>(null) }
     var copiedMagnet by remember(entry.key) { mutableStateOf(false) }
     val magnetUri = resolveMagnetUri(entry)

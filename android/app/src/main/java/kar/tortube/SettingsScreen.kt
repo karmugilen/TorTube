@@ -667,6 +667,7 @@ private fun ConnectionsSection(
             onSelect = onDownloadRateKiB,
         )
         GroupDivider()
+        var peersDraft by remember(state.maxPeers) { mutableFloatStateOf(state.maxPeers.toFloat()) }
         Column(
             modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
         ) {
@@ -679,12 +680,15 @@ private fun ConnectionsSection(
                         color = colors.onSurfaceVariant,
                     )
                 }
-                ValueBadge("${state.maxPeers}")
+                ValueBadge("${peersDraft.toInt()}")
             }
             Slider(
-                value = state.maxPeers.toFloat(),
-                onValueChange = { onMaxPeers(it.toInt()) },
-                onValueChangeFinished = onMaxPeersCommit,
+                value = peersDraft,
+                onValueChange = { peersDraft = it },
+                onValueChangeFinished = {
+                    onMaxPeers(peersDraft.toInt())
+                    onMaxPeersCommit()
+                },
                 valueRange = 8f..500f,
                 modifier = Modifier.fillMaxWidth(),
             )
