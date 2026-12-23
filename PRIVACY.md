@@ -1,69 +1,87 @@
-# Privacy policy: Torrent Player
+# Privacy Policy: TorTube
 
-Last updated: 2026-10-26
+Last updated: 2026-12-23
 
-Torrent Player (`torrentplayer.app` on Google Play, `webtor.app` on F-Droid
-and GitHub) is a free, open-source BitTorrent client for Android. This policy
-explains what the app does with information. The source code is at
-<https://github.com/karmugilen/torrent-player>.
+TorTube is a free, open-source peer-to-peer media streaming and BitTorrent client
+for Android. This policy explains what the app stores locally and what network
+connections it makes. The source code is at
+<https://github.com/karmugilen/TorTube>.
 
 ## What the developer collects
 
-Nothing. The app has no accounts, advertising, analytics, crash reporting or
-telemetry, and it sends nothing to the developer. There is no developer server.
+Nothing. TorTube has no accounts, no sign-in, no advertising, no analytics, no
+crash reporting, and no developer server. Nothing is sent to the developer.
 
 ## What stays on your phone
 
-Your torrent list, settings, playback positions, downloaded files, caches
-(peer addresses, DHT contacts, video previews) are stored only on your device. Android's backup
-covers only the app's settings file. Uninstalling the app deletes its private
-data; files you saved to a shared folder stay where you put them.
+Your library, playback bookmarks, settings, downloaded files, video previews,
+and local P2P mesh catalog (`catalog.db`) are stored only on your device.
+Uninstalling the app deletes its private data; files you saved to a shared
+folder stay where you put them.
 
-## Network connections the app makes
+## Decentralized P2P Mesh & Search
 
-BitTorrent is peer-to-peer. When you add or play a torrent, or seed one:
+TorTube includes a serverless peer-to-peer mesh for discovering and searching
+catalog entries shared by other TorTube devices:
 
-- **Peers and trackers.** Your IP address and the torrent's info hash are shared
-  with the trackers, DHT nodes and peers the app connects to, and the data you
-  download and upload is exchanged with those peers. This is how BitTorrent
-  works and other people in the swarm can see it.
-- **Public tracker list.** Once a day the app downloads a public list of
-  trackers from
-  `https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt`
-  (GitHub). The request does not include your torrents. Up to 24 of these
-  trackers are added to public torrents (never to private ones).
-- **WebRTC.** To connect to browser-based peers, the app asks STUN servers run
-  by Google, Twilio and Cloudflare for your public address. They see your IP
-  address.
-- **Optional Tracker DNS.** By default the app uses your device's system DNS.
-  If you choose a custom DNS or DNS-over-HTTPS resolver in Settings, Connections
-  (Cloudflare, Google, Quad9, AdGuard, or a custom server), tracker hostnames
-  are resolved through that server instead.
-- **Seeding.** Seeding is on by default: after a download completes, its pieces
-  are uploaded to other peers until a share ratio of 2.0 or 3 hours, only on
-  Wi-Fi (or Ethernet). You can adjust or turn it off in Settings, Seeding.
+- **Rotating random peer ID.** TorTube does not read hardware or permanent
+  device identifiers (`ANDROID_ID` or DRM IDs) for mesh networking. Your mesh
+  peer ID is randomly generated and rotates automatically every UTC day. A
+  separate random local ID is kept strictly on your device for storage sharding
+  and is never sent over the network.
+- **Anonymous search queries.** When you search, TorTube checks your local
+  on-device `catalog.db` first and forwards the query to connected mesh peers
+  using a random per-search request ID with no peer ID attached. Forwarders keep
+  the return route only in memory for the duration of the search. Note that
+  direct peers and public WebTorrent WSS signaling relays can still see the
+  query text and your network IP address while forwarding.
+- **Mesh sharing control.** You can manage mesh relay storage and sharing in
+  Settings, or stop the mesh from the persistent notification (which closes the
+  app).
+
+## BitTorrent & Network Connections
+
+BitTorrent is peer-to-peer. When you stream, download, or seed a torrent:
+
+- **Peers, trackers, and DHT.** Your IP address and the torrent's info hash are
+  shared with the trackers, DHT nodes, and peers you connect to. This is how
+  BitTorrent works and other participants in the swarm can see it.
+- **Public tracker list.** Once a day the app may fetch the public tracker list
+  from `https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt`
+  (GitHub). The request does not include your torrents.
+- **WebRTC & STUN.** To establish direct encrypted P2P DataChannels across
+  networks, the app queries public STUN servers (Google, Cloudflare) and public
+  WebTorrent WSS signaling relays to exchange SDP offers/answers. Those servers
+  see your IP address.
+- **LAN Discovery (mDNS / LSD).** While the app is in the foreground on Wi-Fi,
+  it broadcasts local network discovery packets to find nearby TorTube devices
+  on the same router.
+- **Optional Tracker DNS.** By default TorTube uses your device's system DNS.
+  If you pick a custom DNS or DNS-over-HTTPS resolver in Settings, tracker
+  hostnames are resolved through that resolver instead.
+- **Seeding.** Seeding is on by default on Wi-Fi/Ethernet according to your
+  Settings and can be adjusted or disabled at any time.
 
 Peer country flags and the peer map use an offline database bundled with the
-app (DB-IP Lite); no lookups are sent.
+app (DB-IP Lite); no IP lookup requests are sent.
 
 ## Permissions
 
-- **Internet and network state:** to download and upload torrent data and pause
-  transfers on networks you exclude.
-- **Notifications and foreground service:** to show transfer progress and keep
-  downloads running while the app is in the background.
-- **Files:** only folders you pick in Android's file picker.
+- **Internet and network state:** to stream, download, and connect to peers,
+  and to respect network preferences.
+- **Notifications and foreground service:** to show playback/transfer progress
+  and keep the mesh relay active while running.
+- **Files:** only folders you explicitly choose in Android's file picker.
 
 ## Children
 
-The app is not directed at children.
+TorTube is not directed at children.
 
 ## Your responsibility
 
-Only download and share content you have the right to. The app has no built-in
-torrent search.
+Only stream, download, and share content you have the right to access.
 
 ## Changes and contact
 
-Changes to this policy are published in this file with a new date. Questions:
-<https://github.com/karmugilen/torrent-player/issues>.
+Changes to this policy are published in this file with an updated date.
+Questions or issues: <https://github.com/karmugilen/TorTube/issues>.

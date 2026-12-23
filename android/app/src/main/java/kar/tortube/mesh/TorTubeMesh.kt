@@ -180,6 +180,8 @@ class TorTubeMesh(context: Context) {
     private val nodeId: ByteArray = loadOrCreateNodeId()
     private val nodeIdHex: String = nodeId.toHex()
     private val selfPeerId: String = nodeIdHex.take(16)
+    /** Install-local random ID used strictly for on-device XOR sharding (never sent on the wire). */
+    private val localShardId: String = loadOrCreateLocalShardId()
     // Deterministic WSS room shard (0..15) so 100,000+ simultaneous users split across 16 shard rooms + 1 global lobby
     private val shardIndex: Int = (selfPeerId.take(2).toIntOrNull(16) ?: 0) and 0x0F
     private val shardInfoHash: ByteArray = MessageDigest.getInstance("SHA-1")
@@ -344,7 +346,7 @@ class TorTubeMesh(context: Context) {
     private val wssThumbBuffers = ConcurrentHashMap<String, Array<ByteArray?>>()
     private val tcpThumbInFlight = ConcurrentHashMap.newKeySet<String>()
     private val rtcThumbReqAt = ConcurrentHashMap<String, Long>()
-    private val selfNodePrefix: Int = MeshHashMath.prefix32(selfPeerId)
+    private val selfNodePrefix: Int = MeshHashMath.prefix32(localShardId)
     private val bloomCapablePeers = ConcurrentHashMap<String, Long>()
     private val lastSyncedRemoteDigest = ConcurrentHashMap<String, Pair<Int, Long>>()
     private val lastRemoteDigest = ConcurrentHashMap<String, CatalogDigest>()
@@ -812,7 +814,7 @@ class TorTubeMesh(context: Context) {
     }
 
     private fun enforceRelayBudget(): Boolean {
-        val evicted = relayStore.enforceBudget(catalogDb, selfPeerId)
+        val evicted = relayStore.enforceBudget(catalogDb, localShardId)
         if (evicted.isEmpty()) return false
         for (ih in evicted) {
             watchers.remove(ih)
@@ -1480,7 +1482,7 @@ class TorTubeMesh(context: Context) {
             limit = 80,
         )
 
-        val reqId = "${nodeIdHex.take(8)}_${txSeq.getAndIncrement()}"
+        val reqId = ByteArray(8).also { SecureRandom().nextBytes(it) }.toHex()
         seenSearchIds[reqId] = System.currentTimeMillis()
         val havePrefixes = localMatches
             .asSequence()
@@ -1496,7 +1498,6 @@ class TorTubeMesh(context: Context) {
         scope.launch {
             val payload = buildJsonObject {
                 put("t", "sreq")
-                put("p", selfPeerId)
                 put("id", reqId)
                 put("q", q)
                 put("ttl", MAX_SEARCH_TTL)
@@ -1509,20 +1510,29 @@ class TorTubeMesh(context: Context) {
         return localMatches
     }
 
-    private fun broadcastSearchFrame(payload: String, excludePeerId: String? = null) {
+    private fun broadcastSearchFrame(
+        payload: String,
+        excludePeerId: String? = null,
+        excludeAddr: InetSocketAddress? = null,
+    ) {
+        val skipPeer = excludePeerId?.takeIf { it.isNotBlank() }
         // 1. All open direct WebRTC DataChannels (fastest, zero relay load)
         for (peerId in rtcTransport.openPeerIds()) {
-            if (excludePeerId != null && peerId.equals(excludePeerId, ignoreCase = true)) continue
+            if (skipPeer != null && peerId.equals(skipPeer, ignoreCase = true)) continue
             rtcTransport.sendText(peerId, payload)
         }
         // 2. All verified direct UDP peers (LAN / open NAT)
         verifiedPeers.values
             .asSequence()
-            .filter { !it.address.isUnresolved && (excludePeerId == null || !it.peerId.equals(excludePeerId, ignoreCase = true)) }
+            .filter {
+                !it.address.isUnresolved &&
+                    (skipPeer == null || !it.peerId.equals(skipPeer, ignoreCase = true)) &&
+                    (excludeAddr == null || it.address != excludeAddr)
+            }
             .take(MAX_SEARCH_UDP_FANOUT)
             .forEach { vp -> sendMeshFrame(payload, vp.address) }
         // 3. WSS signaling relays for peers whose direct WebRTC DataChannel isn't open yet (first hop only)
-        if (excludePeerId == null) {
+        if (skipPeer == null && excludeAddr == null) {
             wssSignaler.broadcastFrame(payload)
         }
     }
@@ -1594,7 +1604,6 @@ class TorTubeMesh(context: Context) {
             }
             val fwdPayload = buildJsonObject {
                 put("t", "sreq")
-                put("p", selfPeerId)
                 put("id", reqId)
                 put("q", q)
                 put("ttl", ttl - 1)
@@ -1602,7 +1611,8 @@ class TorTubeMesh(context: Context) {
                     put("have", combinedHave.take(MAX_SEARCH_HAVE_PREFIXES).joinToString(","))
                 }
             }.toString()
-            broadcastSearchFrame(fwdPayload, excludePeerId = remotePeerId)
+            val excludeAddr = (origin as? SearchOrigin.Udp)?.address
+            broadcastSearchFrame(fwdPayload, excludePeerId = remotePeerId, excludeAddr = excludeAddr)
         }
     }
 
@@ -2314,10 +2324,16 @@ class TorTubeMesh(context: Context) {
 
     private fun handleMeshFrame(body: String, sender: InetSocketAddress) {
         val obj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return
+        val msgType = obj["t"]?.jsonPrimitive?.content
+        if (msgType == "sreq") {
+            val peerHint = obj["p"]?.jsonPrimitive?.content?.trim().orEmpty()
+            if (peerHint.equals(selfPeerId, ignoreCase = true)) return
+            handleSearchRequest(obj, peerHint, SearchOrigin.Udp(sender))
+            return
+        }
         val remotePeerId = obj["p"]?.jsonPrimitive?.content?.trim().orEmpty()
         // Ignore malformed packets or our own loopback/hairpinned packets
         if (remotePeerId.length < 8 || remotePeerId.equals(selfPeerId, ignoreCase = true)) return
-        val msgType = obj["t"]?.jsonPrimitive?.content
         if (msgType == "bye") {
             val existing = verifiedPeers[remotePeerId]
             if (existing != null && !existing.address.isUnresolved && existing.address.address != sender.address) {
@@ -2983,9 +2999,15 @@ class TorTubeMesh(context: Context) {
         roomInfoHash: String? = null,
     ) {
         val obj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return
+        val msgType = obj["t"]?.jsonPrimitive?.content
+        if (msgType == "sreq") {
+            val peerHint = obj["p"]?.jsonPrimitive?.content?.trim().orEmpty()
+            if (peerHint.equals(selfPeerId, ignoreCase = true)) return
+            handleSearchRequest(obj, peerHint, SearchOrigin.Wss(relayUrl, fromWssPeerId, offerId))
+            return
+        }
         val remotePeerId = obj["p"]?.jsonPrimitive?.content?.trim().orEmpty()
         if (remotePeerId.length < 8 || remotePeerId.equals(selfPeerId, ignoreCase = true)) return
-        val msgType = obj["t"]?.jsonPrimitive?.content
         if (msgType == "bye") {
             val expectedPrefix = fromWssPeerId
                 ?.takeIf { it.startsWith("-TT1000-") }
@@ -3792,40 +3814,39 @@ class TorTubeMesh(context: Context) {
      * survives app uninstall/reinstall and Clear Data) with Widevine `MediaDrm` hardware ID fallback.
      * Prevents peer cloning or inflated peer counts when a user reinstalls or clears data.
      */
+    /**
+     * Daily-rotating random 20-byte mesh peer ID.
+     * Rotates automatically every UTC day and uses pure cryptographic randomness (no ANDROID_ID
+     * or hardware DRM identifiers) so peers and public WSS relays cannot link activity across days
+     * or across reinstalls.
+     */
     private fun loadOrCreateNodeId(): ByteArray {
-        val androidId = runCatching {
-            Settings.Secure.getString(appContext.contentResolver, Settings.Secure.ANDROID_ID)
-        }.getOrNull()?.trim().orEmpty()
-        if (androidId.length >= 8 && !androidId.equals("9774d56d682e549c", ignoreCase = true)) {
-            val digest = MessageDigest.getInstance("SHA-256")
-                .digest("tortube:device:v2:$androidId".toByteArray(StandardCharsets.UTF_8))
-            return digest.copyOf(20)
-        }
-        // Fallback 1: Widevine hardware DRM device unique ID (also survives uninstall/reinstall)
-        val drmId = runCatching {
-            val widevineUuid = java.util.UUID(-0x121074568629b532L, -0x5c37d8232ae2de13L)
-            MediaDrm(widevineUuid).use { drm ->
-                drm.getPropertyByteArray(MediaDrm.PROPERTY_DEVICE_UNIQUE_ID)
-            }
-        }.getOrNull()
-        if (drmId != null && drmId.size >= 8) {
-            val digest = MessageDigest.getInstance("SHA-256").apply {
-                update("tortube:drm:v2:".toByteArray(StandardCharsets.UTF_8))
-                update(drmId)
-            }.digest()
-            return digest.copyOf(20)
-        }
-        // Fallback 2: persisted random ID
+        val todayUtc = System.currentTimeMillis() / 86_400_000L
+        val savedDay = prefs.getLong(KEY_NODE_ID_DAY, -1L)
         val saved = prefs.getString(KEY_NODE_ID, null)
-        if (saved != null && saved.length == 40) {
+        if (savedDay == todayUtc && saved != null && saved.length == 40) {
             runCatching {
                 return ByteArray(20) { i -> saved.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
             }
         }
         val bytes = ByteArray(20)
         SecureRandom().nextBytes(bytes)
-        prefs.edit().putString(KEY_NODE_ID, bytes.toHex()).apply()
+        prefs.edit()
+            .putString(KEY_NODE_ID, bytes.toHex())
+            .putLong(KEY_NODE_ID_DAY, todayUtc)
+            .apply()
         return bytes
+    }
+
+    /** Install-local random ID kept strictly on-device for stable XOR catalog sharding. */
+    private fun loadOrCreateLocalShardId(): String {
+        val saved = prefs.getString(KEY_LOCAL_SHARD_ID, null)
+        if (saved != null && saved.length == 16) return saved
+        val bytes = ByteArray(8)
+        SecureRandom().nextBytes(bytes)
+        val hex = bytes.toHex()
+        prefs.edit().putString(KEY_LOCAL_SHARD_ID, hex).apply()
+        return hex
     }
 
     private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
@@ -3834,6 +3855,8 @@ class TorTubeMesh(context: Context) {
         private const val TAG = "TorTubeMesh"
         private const val PREFS_NAME = "tortube_mesh"
         private const val KEY_NODE_ID = "node_id"
+        private const val KEY_NODE_ID_DAY = "node_id_day"
+        private const val KEY_LOCAL_SHARD_ID = "local_shard_id"
         private const val KEY_UDP_PORT = "udp_port"
         private const val KEY_SHARING_ENABLED = "sharing_enabled"
         private const val KEY_RELAY_NODE_ENABLED = "relay_node_enabled"
