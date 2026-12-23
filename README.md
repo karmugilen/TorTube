@@ -47,7 +47,7 @@
 - **Watch immediately with Direct Play.** Tap any result, paste a magnet, or open a `.torrent` file to stream straight from a bounded RAM cache in the built-in `mpv` player with no full download required.
 - **Seeking that keeps up.** Jump anywhere in a video and the Rust engine fetches the new playhead first, hedges slow blocks to faster peers, and pulls MP4/MKV keyframes ahead.
 - **Phones, tablets, and Android TV.** Adaptive layouts, split-screen tablet player, D-pad Leanback navigation, and Material 3 AMOLED design.
-- **Private by design.** No ads, no accounts, no analytics, and no central tracking.
+- **Private by design.** No ads, no accounts, no analytics, and no central tracking. Mesh search uses a daily-rotating ephemeral ID and anonymous search frames so relays cannot build a per-device history.
 - **GitHub release checker.** Checks GitHub Releases on launch (and manually in Settings → About) and opens the release page when a new version is available.
 
 ---
@@ -56,10 +56,12 @@
 
 ### Community Search & P2P Mesh (v2)
 - **Opt-in / Opt-out anytime:** Choose at first launch or toggle **Community search** in Settings → Network. When off, search is disabled and replaced with a clean **Add torrent manually** screen.
-- **Server-free P2P discovery:** Devices connect across Wi-Fi and mobile networks (4G/5G CGNAT) over sharded WebTorrent WSS rooms, direct encrypted WebRTC DataChannels, DHT, UDP/TCP, and local LAN discovery.
+- **Server-free P2P discovery:** Devices connect across Wi-Fi and mobile networks (4G/5G CGNAT) over sharded WebTorrent WSS rooms, direct encrypted WebRTC DataChannels, LAN direct mesh boost on the same Wi-Fi, DHT, UDP/TCP, and local discovery.
+- **Fast on-disk catalog & delta sync:** Stores up to 100 MB (~200,000+ entries) in an on-disk SQLite FTS4 database with Bloom + Zstd delta sync, 20-byte digest fast-path, and XOR-sharded eviction so peers collectively retain a wider catalog.
+- **Search privacy:** Daily-rotating ephemeral mesh IDs and anonymous search frames keep public relays from correlating searches to a device.
 - **Rich media badges:** Displays probed resolution (`4K`, `1080p`, `720p`), codec (`H.265`, `H.264`, `AV1`, `VP9`), `HDR`, audio languages, subtitles, and peak seed counts (`▲`).
 - **Hide / Report:** Hide any result locally and block its hash from your relay.
-- **Bounded 100 MB catalog:** Oldest entries are automatically evicted once 100 MB is reached.
+- **Battery-aware mesh:** Adaptive background governor and bounded wake locks keep battery use low; stopping from the notification cleanly closes the app and restores the mesh on reopen.
 
 ### Built-in Player & Direct Play
 - **Direct Play from RAM:** Streams directly from a bounded RAM cache plus a small verified startup cache so large videos play smoothly without filling device storage.
@@ -67,8 +69,9 @@
   - Buffered-range seek bar with seek-first prefetching and Ambient Mode header glow.
   - Touch gestures: swipe left for brightness, right for volume, sideways to seek, double-tap to skip, hold for 2× and slide for 0.25×–4× speed.
   - Audio & subtitle track picker, aspect ratio modes (Best fit, Crop, Stretch, 16:9, 4:3), rotation lock, Picture-in-Picture, and episode next/previous.
+  - Audio focus & media controls: pauses automatically on calls or unplugged headphones/Bluetooth, responds to headset and lock-screen controls, and matches the display refresh rate seamlessly on Android 11+.
   - Built from source as LGPL libraries; versions and licenses in [NOTICE.md](NOTICE.md).
-- **Continue watching:** Every video and episode remembers your exact playback position.
+- **Predictive instant-start & continuity:** Prefetches the opening of top results and auto-saves your exact playback position every 20 seconds (10 seconds in PiP), with Android Baseline Profiles for faster startup and smoother scrolling.
 
 ### Modern BitTorrent Engine (`engine-rs`)
 - Native Rust engine supporting BitTorrent v1 & v2 (BEP 52), BEP 55 hole punching over IPv4 & IPv6, WebTorrent, WebSeeds (`url-list`), DHT, PEX, LSD, uTP, and MSE/PE encryption.
@@ -205,6 +208,17 @@ Phones, tablets, and Android TV devices running Android 8.0 (API 26) or newer.
 
 BitTorrent and peer-to-peer streaming are legal technologies used to distribute open films, Linux distributions, games, and datasets. Use TorTube only with content you have the right to stream or share.
 </details>
+
+---
+
+## What’s new
+
+Full release notes are on [GitHub Releases](https://github.com/karmugilen/TorTube/releases).
+
+- **1.0.6**: Rotating daily mesh ID and anonymous search frames, updated TorTube Privacy Policy, seamless refresh-rate matching (Android 11+), audio focus / headphone unplug / MediaSession controls, predictive instant-start, auto-resume every 20s, LAN direct mesh boost, Android Baseline Profile, adaptive battery governor, and smoother UI performance.
+- **1.0.5**: Bloom + Zstd delta sync, 20-byte digest fast-path, XOR-sharded 100 MB eviction, and zero-duplicate gossip.
+- **1.0.4**: On-disk SQLite FTS4 catalog (`catalog.db`) for low RAM use at ~200,000+ entries.
+- **1.0.3**: Stopping from the mesh notification cleanly stops and closes the app; reopening restores the mesh and notification.
 
 ---
 
