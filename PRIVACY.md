@@ -56,6 +56,9 @@ BitTorrent is peer-to-peer. When you stream, download, or seed a torrent:
 - **LAN Discovery (mDNS / LSD).** While the app is in the foreground on Wi-Fi,
   it broadcasts local network discovery packets to find nearby TorTube devices
   on the same router.
+- **Play on TV.** When you open the "Play on TV" list, the app looks for DLNA TVs
+  on your Wi-Fi. If you pick one, your phone sends it the video and its title over
+  that Wi-Fi until you stop.
 - **Optional Tracker DNS.** By default TorTube uses your device's system DNS.
   If you pick a custom DNS or DNS-over-HTTPS resolver in Settings, tracker
   hostnames are resolved through that resolver instead.

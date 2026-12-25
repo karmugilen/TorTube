@@ -1,10 +1,5 @@
 package kar.tortube
 
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -47,11 +42,12 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlin.math.sin
 import kar.tortube.core.PieceTelemetry
 
 /**
- * Material 3 soft-tile heat grid for torrent piece telemetry.
- * Dense rounded cells with clear waiting contrast; mixed bands share one clip.
+ * Material 3 dot grid for torrent piece telemetry.
+ * Dense round dots with clear waiting contrast; mixed bands share one clip.
  */
 @Composable
 fun PieceHeatGridSection(
@@ -102,15 +98,8 @@ fun PieceHeatGridSection(
         val buffer = remember(map) { map.playbackDetail?.let { playbackBufferModel(it, map.playback) } }
         val layout = remember(buckets.size) { pieceHeatLayout(buckets.size) }
         // Blocks being fetched breathe between two amber strengths so activity is visible.
-        val pulse = if (summary.selectedReceiving > 0 && !frozen) {
-            val transition = rememberInfiniteTransition(label = "pieceReceiving")
-            transition.animateFloat(
-                initialValue = 0.55f,
-                targetValue = 1f,
-                animationSpec = infiniteRepeatable(tween(durationMillis = 700), RepeatMode.Reverse),
-                label = "pieceReceivingAlpha",
-            )
-        } else null
+        val breathing = summary.selectedReceiving > 0 && !frozen
+        val clock = rememberDotClock(moving = !frozen)
         val markers = remember(files, map.pieceLength, buckets) {
             fileBoundaryMarkers(files, map.pieceLength, buckets)
         }
@@ -209,13 +198,10 @@ fun PieceHeatGridSection(
                         val cols = layout.columns
                         val (cell, gap) = pieceHeatSquareCell(size.width, size.height, layout)
                         if (cell <= 0f) return@Canvas
-                        val radius = CornerRadius(
-                            x = (cell * 0.28f).coerceIn(2.5f, 6f),
-                            y = (cell * 0.28f).coerceIn(2.5f, 6f),
-                        )
+                        val radius = CornerRadius(cell / 2)
                         val stroke = Stroke(width = 1.1f)
                         val activeStroke = Stroke(width = 1.8f)
-                        val receivingAlpha = pulse?.value ?: 1f
+                        val receivingAlpha = if (breathing) 0.78f + 0.22f * sin(clock.value * 4.5f) else 1f
 
                         // One solid color per tile: state and progress are read from color,
                         // so tiles stay small and legible at the dense 32-column layout.
@@ -243,7 +229,7 @@ fun PieceHeatGridSection(
 
                             val fill = when {
                                 working -> receivingColor.copy(alpha = receivingAlpha)
-                                progress >= 1f -> tint
+                                progress >= 1f -> tint.copy(alpha = tint.alpha * dotShimmer(clock.value, col, row))
                                 // Partial blocks deepen toward the done color as pieces land.
                                 progress > 0f -> tint.copy(alpha = 0.22f + 0.6f * progress)
                                 priority != null -> tint.copy(alpha = 0.16f)
@@ -359,13 +345,6 @@ private fun PlaybackBufferSection(model: PlaybackBufferModel, pieceLength: Long,
     val colors = MaterialTheme.colorScheme
     val pieceColors = LocalPieceColors.current
     val receiving = model.tiles.any { it.receiving > 0 }
-    val pulse = if (receiving && !frozen) {
-        rememberInfiniteTransition(label = "bufferReceiving").animateFloat(
-            initialValue = 0.5f, targetValue = 1f,
-            animationSpec = infiniteRepeatable(tween(durationMillis = 600), RepeatMode.Reverse),
-            label = "bufferReceivingAlpha",
-        )
-    } else null
     val layout = remember(model.tiles.size) { pieceHeatLayout(model.tiles.size.coerceAtMost(MAX_PIECE_HEAT_CELLS)).copy(cellCount = model.tiles.size) }
     val rows = (model.tiles.size + layout.columns - 1) / layout.columns
     val bufferLayout = layout.copy(rows = rows)
@@ -373,6 +352,7 @@ private fun PlaybackBufferSection(model: PlaybackBufferModel, pieceLength: Long,
     val density = LocalDensity.current
     val heightDp = remember(bufferLayout, widthPx, density) { pieceHeatHeightDp(bufferLayout, widthPx, density.density).dp }
     var peek by remember(model) { mutableStateOf<Int?>(null) }
+    val clock = rememberDotClock(moving = !frozen)
     val ahead = model.readyAhead * pieceLength
     val behind = model.readyBehind * pieceLength
 
@@ -411,7 +391,7 @@ private fun PlaybackBufferSection(model: PlaybackBufferModel, pieceLength: Long,
                 val cols = bufferLayout.columns
                 val (cell, gap) = pieceHeatSquareCell(size.width, size.height, bufferLayout)
                 if (cell <= 0f) return@Canvas
-                val radius = CornerRadius((cell * 0.28f).coerceIn(2.5f, 6f))
+                val radius = CornerRadius(cell / 2)
                 val waiting = Stroke(width = 1.4f)
                 model.tiles.forEachIndexed { index, tile ->
                     val origin = Offset((index % cols) * (cell + gap), (index / cols) * (cell + gap))
@@ -419,11 +399,11 @@ private fun PlaybackBufferSection(model: PlaybackBufferModel, pieceLength: Long,
                     val tint = tile.tier?.let { pieceColors.playback(it) } ?: (pieceColors.done ?: colors.primary)
                     when {
                         tile.receiving > 0 -> {
-                            drawRoundRect(pieceColors.getting.copy(alpha = pulse?.value ?: 1f), origin, cellSize, radius)
+                            drawRoundRect(pieceColors.getting.copy(alpha = if (receiving && !frozen) 0.75f + 0.25f * sin(clock.value * 5f) else 1f), origin, cellSize, radius)
                             drawRoundRect(tint, origin, cellSize, radius, style = waiting)
                         }
                         tile.done -> {
-                            drawRoundRect(tint, origin, cellSize, radius)
+                            drawRoundRect(tint.copy(alpha = tint.alpha * dotShimmer(clock.value, index % cols, index / cols)), origin, cellSize, radius)
                             if (tile.savedOnly) {
                                 // Saved on storage: a small inner mark distinguishes it from RAM.
                                 val inset = cell * 0.32f

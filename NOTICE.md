@@ -44,3 +44,7 @@ The built-in torrent search engine, DNS-over-HTTPS networking, Torznab support, 
 `android/app/src/main/java/kar/tortube/search/` are adapted from
 [prajwalch/TorrentSearch](https://github.com/prajwalch/TorrentSearch), licensed under the MIT License
 (Copyright (c) 2025 Prajwal Chhetri).
+
+## README artwork
+
+The block letters in the README pictures (`docs/images/readme/hero-*.svg` and `scripts/readme-graphics/letters.json`) were made with [ascii.rest](https://github.com/bas3line/ascii) 0.4.0, MIT License, Copyright (c) 2026 bas3line. They are not part of the app.
