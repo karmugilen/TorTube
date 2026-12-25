@@ -134,7 +134,7 @@ Open a section for the full list.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/engine-dark.svg" />
-    <img src="docs/images/readme/engine-light.svg" width="100%" alt="The swarm feeds the Rust engine, which streams to your player and writes to storage or RAM. The app controls the engine over JNI." />
+    <img src="docs/images/readme/engine-light.svg" width="100%" alt="The swarm feeds the Rust engine, which streams to the built-in player and writes to storage or RAM. The app controls the engine over JNI." />
   </picture>
 </p>
 

@@ -124,7 +124,7 @@ def engine(f):
     bx(29, 0, 30, "tortube app", ["search mesh, player, UI"])
     bx(0, 9, 24, "swarm", ["", "TCP uTP WebRTC", "DHT PEX LSD", "BitTorrent v1 + v2", ""])
     bx(33, 8, 25, "rust engine", ["", "playhead first", "", "checks every piece", "", "punches through NAT", ""], "g", "p")
-    bx(67, 4, 21, "your player", ["built-in mpv", "or an external app"])
+    bx(67, 4, 21, "built-in player", ["mpv and FFmpeg,", "inside the app"])
     bx(67, 17, 21, "storage", ["your folder, or", "a bounded RAM cache"])
     flow([(x, 12, "─") for x in range(25, 32)], "o")
     flow([(44, y, "│") for y in range(3, 8)], "p")
@@ -143,7 +143,7 @@ def draw_engine():
         8,
         1.0,
         engine,
-        "The swarm feeds the Rust engine, which streams to your player and writes to storage or RAM. The Android app controls the engine over JNI.",
+        "The swarm feeds the Rust engine, which streams to the built-in player and writes to storage or RAM. The Android app controls the engine over JNI.",
         0,
     )
 
